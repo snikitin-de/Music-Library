@@ -24,14 +24,13 @@ let cards=[
 ];
 ''' + function + r'''
 updateDuplicateSummaryCounts();
-for(const id of ['duplicateMetric','duplicateFilesMetric','duplicatePageFilesMetric']) assert.equal(fields[id].textContent,'2',id);
-for(const id of ['duplicateGroupsMetric','duplicatePageGroupsMetric']) assert.equal(fields[id].textContent,'1',id);
-for(const id of ['reviewGroupsMetric','reviewGroupsSummaryMetric','duplicatePageReviewMetric']) assert.equal(fields[id].textContent,'1',id);
+for(const id of ['duplicateMetric','duplicateGroupsMetric','duplicatePageGroupsMetric']) assert.equal(fields[id].textContent,'1',id);
+for(const id of ['reviewGroupsMetric','reviewGroupsSummaryMetric']) assert.equal(fields[id].textContent,'1',id);
 cards.shift();updateDuplicateSummaryCounts();
-assert.equal(fields.duplicatePageFilesMetric.textContent,'0');assert.equal(fields.duplicateFilesMetric.textContent,'0');
-assert.equal(fields.duplicatePageReviewMetric.textContent,'1');
+assert.equal(fields.duplicatePageGroupsMetric.textContent,'0');assert.equal(fields.duplicateMetric.textContent,'0');
+assert.equal(fields.reviewGroupsMetric.textContent,'1');
 cards=[];updateDuplicateSummaryCounts();
-assert.equal(fields.duplicatePageReviewMetric.textContent,'0');
+assert.equal(fields.reviewGroupsMetric.textContent,'0');
 '''
         result = subprocess.run(['node', '-'], input=script, text=True, encoding='utf-8', capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -69,14 +68,13 @@ assert.equal(fields.duplicatePageReviewMetric.textContent,'0');
         function = source[start:end].replace('{{', '{').replace('}}', '}')
         script = r'''
 const assert = require('node:assert/strict');
-const cards = Array.from({length:25}, (_,i)=>({hidden:false,dataset:{search:i===24?'ёлка редкий альбом':'другой трек',reviewOnly:i===24?'yes':'no'}}));
-const duplicateFilter={value:'all'};
+const cards = Array.from({length:26}, (_,i)=>({hidden:false,dataset:{search:i===24?'ёлка редкий альбом':'другой трек',reviewOnly:i===25?'yes':'no'}}));
 const duplicateSearch={value:'  ЁЛКА  ',closest:()=>({classList:{toggle(){}}})};
 const empty={classList:{toggle(_,v){this.visible=v;}}};
 const document={getElementById:()=>empty};
 let matches;
 const playbackContext='duplicates';let queueGroups;
-function updatePlaybackQueue(){queueGroups=cards.filter(card=>!card.hidden);}
+function updatePlaybackQueue(){queueGroups=cards.filter(card=>!card.hidden && card.dataset.reviewOnly!=='yes');}
 const duplicatePager={setItems(items){matches=items;}};
 function updateSearchPlaceholder(){}
 ''' + function + r'''
@@ -88,12 +86,47 @@ duplicateSearch.value='no match'; applyDuplicateFilters();
 assert.equal(matches.length,0); assert.equal(empty.classList.visible,true);
 duplicateSearch.value=''; applyDuplicateFilters();
 assert.equal(matches.length,25); assert.equal(empty.classList.visible,false);
-duplicateFilter.value='review'; applyDuplicateFilters();
-assert.deepEqual(matches,[cards[24]],'Review filtering includes unmounted groups');
+assert.equal(matches.includes(cards[25]),false,'Uncertain groups belong to mismatches');
 duplicateSearch.value='другой'; applyDuplicateFilters();
-assert.equal(matches.length,0,'Search and review filter must both match');
-duplicateFilter.value='duplicates'; applyDuplicateFilters();
 assert.equal(matches.length,24);
+assert.equal(cards[25].hidden,false,'Duplicate search must not alter the mismatch page');
+'''
+        result = subprocess.run(['node', '-'], input=script, text=True, encoding='utf-8', capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_track_menu_trashes_only_its_single_row_and_uses_the_existing_button(self):
+        script = PLAYLISTS_JS + r'''
+const assert = require('node:assert/strict');
+const playlists = Object.create(ReportPlaylists.prototype);
+const moved = [];
+const makeRow = path => ({dataset:{filePath:path}, querySelector:()=>({disabled:false,click(){moved.push(path);}})});
+const first = makeRow('D:/Music/first.flac');
+const second = makeRow('D:/Music/second.flac');
+const ui = {};
+for (const id of ['trackPlaylistSearch','addTrackToPlaylist','playTrackNext','addTrackToQueue','removeTrackFromPlaylist','trashTrack','playlistTrackMenu','trackPlaylistPicker']) {
+  ui[id] = {hidden:true,setAttribute(){},focus(){}};
+}
+ui.playlistTrackMenu.hidden = true;
+playlists.ui = ui;
+playlists.resolveTrack = path => ({path});
+playlists.positionMenu = () => {};
+const selection = {selected:new Set(), selectedRows:()=>[first,second]};
+const trigger = row => ({closest:()=>row,setAttribute(){},focus(){}});
+playlists.openMenu(trigger(second), selection);
+assert.equal(ui.trashTrack.hidden,false);
+playlists.sendToTrash();
+assert.deepEqual(moved,['D:/Music/second.flac']);
+assert.equal(ui.playlistTrackMenu.hidden,true);
+playlists.sendToTrash();
+assert.deepEqual(moved,['D:/Music/second.flac'],'Closed menus cannot repeat a move');
+playlists.openMenu(trigger(null), selection);
+assert.equal(ui.trashTrack.hidden,true,'The single-file action must not operate on a batch');
+playlists.sendToTrash();
+assert.equal(moved.length,1);
+playlists.openMenu(trigger(first), selection);
+playlists.menuTrashButton.disabled = true;
+playlists.sendToTrash();
+assert.equal(moved.length,1,'An ongoing operation disables file actions');
 '''
         result = subprocess.run(['node', '-'], input=script, text=True, encoding='utf-8', capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -148,6 +181,7 @@ const playbackContext='duplicates';
 function updatePlaybackQueue(){}
 const duplicatePager={setItems(items){pageItems=items;}};
 const ReportDuplicates={refresh(){}}; // Layout is exercised separately; this fixture models file removal only.
+let identityRenders=0;const identityReview={render(){identityRenders++;}};
 let candidates=['D:/Music/a.mp3','D:/Music/b.mp3'].map((path,i)=>({dataset:{filePath:path,search:i===0?'removed album':'remaining album',referenceBetter:i===0?'bitrate':''},remove(){candidates=candidates.filter(c=>c!==this);}}));
 const reference={dataset:{search:'best track'}};
 const cell={dataset:{quality:'bitrate'},classList:{toggle(_,on){this.green=on;}}};
@@ -164,13 +198,13 @@ let cards=[group];
 removeDuplicateComparisonsByPaths([String.raw`d:\Music\a.mp3`]);
 assert.equal(comparisonPresent,true,'Keep the reference while other candidates remain');
 assert.equal(cards.length,1); assert.deepEqual(candidates.map(c=>c.dataset.filePath),['D:/Music/b.mp3']);
-assert.equal(group.dataset.count,'1'); assert.equal(fields.duplicateFilesMetric.textContent,'1');
+assert.equal(group.dataset.count,'1'); assert.equal(fields.duplicateMetric.textContent,'1');
 assert.ok(!group.dataset.search.includes('removed album'),'Drop removed candidate metadata from search');
 assert.equal(cell.classList.green,false,'Equal remaining values must lose their old advantage');
 assert.deepEqual(pageItems,[group]);
 removeDuplicateComparisonsByPaths(['D:/Music/b.mp3']);
 assert.equal(cards.length,0,'Remove empty groups after their last candidate');
-assert.equal(fields.duplicateFilesMetric.textContent,'0');
+assert.equal(fields.duplicateMetric.textContent,'0');assert.equal(identityRenders,2);
 '''
         result = subprocess.run(['node', '-'], input=script, text=True, encoding='utf-8', capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)

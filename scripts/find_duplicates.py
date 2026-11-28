@@ -12,7 +12,7 @@ Example:
 
     python scripts/find_duplicates.py ^
       --library "D:\\Music\\Sorted" ^
-      --quarantine "D:\\Music\\Duplicates" ^
+      --quarantine "D:\\Music\\Quarantine" ^
       --report "reports\\duplicates.csv"
 """
 
@@ -54,7 +54,8 @@ AUDIO_EXTENSIONS = {
     ".wma",
 }
 MANAGED_LIBRARY_FOLDER = "Library"
-MANAGED_STORAGE_FOLDERS = {"duplicates", "trash"}
+# Keep the legacy folder excluded until existing libraries are migrated.
+MANAGED_STORAGE_FOLDERS = {"quarantine", "duplicates", "trash", "corrected"}
 
 FORMAT_PRIORITY = {
     "flac": 100,

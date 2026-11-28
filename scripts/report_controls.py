@@ -3,6 +3,14 @@
 from html import escape
 
 
+def scan_progress_panel(panel_id: str) -> str:
+    return f'''<div class="source-progress" id="{escape(panel_id)}" hidden>
+        <div class="source-progress-caption"><strong data-scan-stage role="status"></strong><span data-scan-details></span></div>
+        <progress max="1" aria-label="Прогресс текущего этапа сканирования"></progress>
+        <div class="source-progress-file" data-scan-file></div>
+      </div>'''
+
+
 def page_actions_html(menu_id: str, label: str, buttons: str) -> str:
     return f"""<details class="page-actions" id="{escape(menu_id)}">
         <summary aria-label="{escape(label)}" title="{escape(label)}">
@@ -152,20 +160,20 @@ REPORT_CONTROLS_JS = r"""
       if (restoreFocus) toggle.focus({preventScroll: true});
     }
     menu.addEventListener('click', event => {
-      if (event.target.closest('.page-actions-panel button')) close(true);
+      if (event.target.closest('.page-actions-panel button') && !event.target.closest('.web-select-trigger')) close(true);
     }, true);
     document.addEventListener('pointerdown', event => {
       if (!menu.contains(event.target)) close();
     });
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape') close(true);
+      if (event.key === 'Escape' && !event.defaultPrevented) close(true);
     });
     window.addEventListener('report-page-change', () => close());
   });
 
   let closeCurrent = null;
   window.addEventListener('report-page-change', () => { if (closeCurrent) closeCurrent(); });
-  document.querySelectorAll('.toolbar select, .playlist-sort select').forEach(select => {
+  document.querySelectorAll('.toolbar select, .playlist-sort select, .identity-audit-controls select').forEach(select => {
     const customIcon = select.parentElement.querySelector('[data-select-icon]');
     const wrapper = document.createElement('div');
     wrapper.className = 'web-select';

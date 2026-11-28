@@ -19,7 +19,7 @@ class DuplicateActionsTests(unittest.TestCase):
         root = Path(temp)
         self.library = root / 'Library'
         self.library.mkdir()
-        self.quarantine = root / 'Duplicates'
+        self.quarantine = root / 'Quarantine'
         self.trash = root / 'Trash'
         self.files = [self.library / name for name in ('a.flac', 'b.flac', 'c.flac')]
         for file in self.files:
@@ -31,14 +31,13 @@ class DuplicateActionsTests(unittest.TestCase):
             SOURCE_BACKUPS=root / 'backups', _SOURCE_PROGRESS=ProgressStore(),
             _REPORT_CACHE={}, _AUDIO_PATH_CACHE={}, _ENRICHMENT_CANDIDATES={},
             library_path=Mock(return_value=str(self.library)),
-            quarantine_path=Mock(return_value=str(self.quarantine)),
             trash_path=Mock(return_value=str(self.trash)),
         ))
         tracks = [dict(path=str(file), name=file.name, tags=[]) for file in self.files]
         server.REPORT_HTML.write_text(render_html(build_payload([], dict(path=str(self.library), tracks=tracks))), encoding='utf-8')
 
     def post(self, path, **body):
-        handler = Mock(path=path)
+        handler = Mock(path=path, headers={'Host':'localhost'})
         handler.read_json.return_value = body
         server.ReportHandler.handle_post(handler)
         return handler.send_json.call_args.args

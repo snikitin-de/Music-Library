@@ -2,7 +2,7 @@
 !Dockerfile
 !requirements.txt
 !requirements-shazam.txt
-!beets-config.yaml
+!beets-config.truenas.yaml
 !scripts/
 !scripts/**
 **/__pycache__/

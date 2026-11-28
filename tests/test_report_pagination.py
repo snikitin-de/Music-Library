@@ -67,6 +67,27 @@ assert.equal(controlsOnly.hidden,false);
 click();
 assert.equal(container.tBodies.length,11);
 assert.equal(controlsOnly.hidden,true,'A playlist with all tracks shown needs no pagination footer');
+let observed;
+global.IntersectionObserver = window.IntersectionObserver = class {
+  constructor(callback) { intersection=callback; }
+  observe(target) { observed=target; }
+};
+const automatic = {hidden:true,dataset:{autoLoad:'true'},querySelector(selector){return selector==='button' ? button : null;}};
+const automaticList = new ReportPagedList(container,automatic,page,()=>{});
+automaticList.setItems(records);automaticList.activate();
+assert.equal(observed,automatic,'Automatic loading observes the footer even when the fallback button is hidden');
+assert.equal(button.hidden,true,'Automatic loading has no visible manual button');
+const firstMounted=container.tBodies[0];firstMounted.open=true;
+intersection([{isIntersecting:true}]);
+assert.equal(container.tBodies.length,20);
+assert.equal(container.tBodies[0],firstMounted,'Adding a batch preserves existing cards');
+assert.equal(firstMounted.open,true);
+intersection([{isIntersecting:true}]);
+assert.equal(container.tBodies.length,25);assert.equal(automatic.hidden,true);
+delete window.IntersectionObserver;
+const fallbackList = new ReportPagedList(container,automatic,page,()=>{});
+fallbackList.setItems(records);fallbackList.activate();
+assert.equal(button.hidden,false,'Browsers without an observer retain a usable fallback');
 """
         result = subprocess.run(['node', '-'], input=REPORT_PAGINATION_JS + '\n' + script, text=True, encoding='utf-8', capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -14,7 +14,7 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ${MUSIC_LIBRARY_HOST:?Set MUSIC_LIBRARY_HOST to the music folder}
+        source: ${MUSIC_LIBRARY_HOST:?Set MUSIC_LIBRARY_HOST to the parent folder containing Library}
         target: /music
         read_only: true
         bind:

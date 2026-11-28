@@ -81,7 +81,7 @@ music-library-agent/
 ```text
 D:\Music\Unsorted
 D:\Music\Sorted
-D:\Music\Duplicates
+D:\Music\Quarantine
 ```
 
 ## Правила тегирования
@@ -264,7 +264,7 @@ MP3 320 kbps обычно лучше MP3 192 kbps, но FLAC лучше любо
 По умолчанию:
 
 - лучший файл остаётся на месте;
-- худшие дубли переносятся в папку `Duplicates`;
+- худшие дубли переносятся в папку `Quarantine`;
 - создаётся CSV-отчёт;
 - ничего не удаляется.
 
@@ -312,13 +312,13 @@ python scripts/find_duplicates.py --library "D:\Music\Sorted" --dry-run
 Перенос худших дублей в карантин:
 
 ```bash
-python scripts/find_duplicates.py --library "D:\Music\Sorted" --quarantine "D:\Music\Duplicates"
+python scripts/find_duplicates.py --library "D:\Music\Sorted" --quarantine "D:\Music\Quarantine"
 ```
 
 Перенос только одного найденного дубля:
 
 ```bash
-python scripts/find_duplicates.py --library "D:\Music\Sorted" --quarantine "D:\Music\Duplicates" --only-file "D:\Music\Sorted\Artist\Album\Track.flac"
+python scripts/find_duplicates.py --library "D:\Music\Sorted" --quarantine "D:\Music\Quarantine" --only-file "D:\Music\Sorted\Artist\Album\Track.flac"
 ```
 
 Импорт через beets:
@@ -344,7 +344,7 @@ python scripts/rerender_html_report.py --html "reports\library.html"
 Если пользователь просит “удалить дубли”, агент должен сначала предложить безопасный вариант:
 
 ```text
-Сначала перенесу худшие дубли в Duplicates и сделаю CSV-отчёт.
+Сначала перенесу худшие дубли в Quarantine и сделаю CSV-отчёт.
 Удалять файлы сразу не буду.
 ```
 

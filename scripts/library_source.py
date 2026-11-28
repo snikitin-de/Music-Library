@@ -96,7 +96,7 @@ def change_source(value: str, confirmation: str, files: SourceFiles, run_command
     return scan_library(validate_folder(value), files, run_command, previous, progress, save_source=True)
 
 
-def scan_library(library: Path, files: SourceFiles, run_command, previous: str, progress=None, *, save_source=False) -> dict:
+def scan_library(library: Path, files: SourceFiles, run_command, previous: str, progress=None, *, save_source=False, prepare_report=None) -> dict:
     files.html.parent.mkdir(parents=True, exist_ok=True)
     scripts = Path(__file__).resolve().parent
     results = []
@@ -128,6 +128,8 @@ def scan_library(library: Path, files: SourceFiles, run_command, previous: str, 
                 staged[files.settings].write_text(json.dumps({"path": str(library)}, ensure_ascii=False, indent=2), encoding="utf-8")
             if not all(source.is_file() for source in staged.values()):
                 raise RuntimeError("Не все файлы нового отчёта созданы; источник не изменён.")
+            if prepare_report:
+                prepare_report(staged[files.html])
             backup.mkdir(parents=True)
             if progress:
                 progress({"stage": "publish", "processed": 0, "total": None, "current": ""})

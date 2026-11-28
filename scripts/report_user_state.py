@@ -7,12 +7,12 @@ import math
 import re
 import tempfile
 from pathlib import Path, PureWindowsPath
-from threading import Lock
+from threading import RLock
 
 
 MAX_REQUEST_BYTES = 24 * 1024 * 1024
 HISTORY_LIMIT = 200
-_LOCK = Lock()
+_LOCK = RLock()
 _ID = re.compile(r"[a-z0-9-]{1,100}")
 _COVER = re.compile(r"data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+")
 

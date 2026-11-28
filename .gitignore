@@ -18,6 +18,9 @@ reports/beets-web-config.yaml
 reports/shazam-python.txt
 reports/cover_backups/
 reports/source_backups/
+reports/identity_backups/
+reports/deleted_empty_files/
+reports/*-plan.md
 
 # Local UI verification artifacts
 reports/*.jpg

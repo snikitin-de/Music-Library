@@ -61,10 +61,13 @@ def playlists_page_html(track_search: str, track_table: str) -> str:
     </section>
 """
 
+from report_dialogs import dialog_header_html
+
+
 PLAYLISTS_CONTROLS_HTML = """
-  <dialog class="playlist-dialog" id="playlistDialog" aria-labelledby="playlistDialogTitle">
+  <dialog class="app-dialog playlist-dialog" id="playlistDialog" aria-labelledby="playlistDialogTitle">
     <form id="playlistForm">
-      <h2 id="playlistDialogTitle">Создать плейлист</h2>
+      """ + dialog_header_html('playlistDialogTitle','Создать плейлист','cancelPlaylist') + """
       <label for="playlistName">Название</label>
       <input id="playlistName" maxlength="80" required>
       <p class="playlist-hint" id="playlistCreateError" role="status"></p>
@@ -74,9 +77,9 @@ PLAYLISTS_CONTROLS_HTML = """
       </div>
     </form>
   </dialog>
-  <dialog class="playlist-dialog" id="playlistDeleteDialog" aria-labelledby="playlistDeleteTitle">
+  <dialog class="app-dialog playlist-dialog" id="playlistDeleteDialog" aria-labelledby="playlistDeleteTitle">
     <form id="playlistDeleteForm">
-      <h2 id="playlistDeleteTitle">Удалить плейлист?</h2>
+      """ + dialog_header_html('playlistDeleteTitle','Удалить плейлист?','cancelPlaylistDelete') + """
       <p id="playlistDeleteName"></p>
       <p id="playlistDeleteError" class="playlist-hint" role="status"></p>
       <div class="playlist-dialog-actions">
@@ -90,6 +93,7 @@ PLAYLISTS_CONTROLS_HTML = """
     <button id="addTrackToQueue" type="button">Добавить в очередь</button>
     <button id="playTrackNext" type="button">Играть следующим</button>
     <button id="removeTrackFromPlaylist" type="button" hidden>Удалить из плейлиста</button>
+    <button id="trashTrack" class="menu-danger" type="button" hidden>Отправить в корзину</button>
     <div id="trackPlaylistPicker" hidden>
       <input id="trackPlaylistSearch" type="search" placeholder="Поиск плейлиста" aria-label="Поиск плейлиста для трека">
       <div id="trackPlaylistOptions"></div>
@@ -242,7 +246,7 @@ class ReportPlaylists {
       'renamePlaylist', 'deletePlaylist', 'playlistDialogTitle', 'playlistNameSubmit',
       'playlistDeleteDialog', 'playlistDeleteForm', 'playlistDeleteName', 'playlistDeleteError', 'cancelPlaylistDelete',
       'playlistForm', 'playlistName', 'playlistCreateError', 'cancelPlaylist', 'playlistTrackMenu',
-      'addTrackToPlaylist', 'playTrackNext', 'addTrackToQueue', 'removeTrackFromPlaylist', 'trackPlaylistPicker', 'trackPlaylistSearch', 'trackPlaylistOptions',
+      'addTrackToPlaylist', 'playTrackNext', 'addTrackToQueue', 'removeTrackFromPlaylist', 'trashTrack', 'trackPlaylistPicker', 'trackPlaylistSearch', 'trackPlaylistOptions',
       'playlistStatus', 'playlistStatusMessage', 'restorePlaylist', 'playlistUnavailableTrack'];
     this.ui = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
     this.items = [];
@@ -361,6 +365,7 @@ class ReportPlaylists {
       });
     }
     ui.removeTrackFromPlaylist.addEventListener('click', () => this.remove());
+    ui.trashTrack.addEventListener('click', () => this.sendToTrash());
     for (const selection of selections) {
       const table = selection.table;
       selection.actions.addEventListener('click', () => {
@@ -826,6 +831,9 @@ class ReportPlaylists {
     this.ui.playTrackNext.hidden = tracks.length !== 1;
     this.ui.addTrackToQueue.hidden = !tracks.length;
     this.ui.removeTrackFromPlaylist.hidden = !playlistId;
+    this.menuTrashButton = rows.length === 1 ? rows[0].querySelector('.trash-one') : null;
+    this.ui.trashTrack.hidden = !this.menuTrashButton;
+    this.ui.trashTrack.disabled = Boolean(this.menuTrashButton?.disabled);
     this.ui.playlistTrackMenu.hidden = false;
     button.setAttribute('aria-expanded', 'true');
     this.positionMenu();
@@ -854,6 +862,14 @@ class ReportPlaylists {
     this.menuTracks = [];
     this.menuPlaylistId = '';
     this.menuPath = '';
+    this.menuTrashButton = null;
+  }
+
+  sendToTrash() {
+    const button = this.menuTrashButton;
+    if (!button || button.disabled) return;
+    this.closeMenu(true);
+    button.click();
   }
 
   renderPicker() {
@@ -966,14 +982,9 @@ class ReportPlaylists {
     if (!updated) this.notify('Не удалось обновить пути треков в плейлистах.');
   }
 
-  notify(message, undo = null) {
-    const status = this.ui.playlistStatus;
+  notify(message, undo = null, options = {}) {
     this.undoDelete = undo;
-    this.ui.playlistStatusMessage.textContent = message;
-    this.ui.restorePlaylist.hidden = !undo;
-    status.hidden = false;
-    clearTimeout(this.statusTimer);
-    if (!undo) this.statusTimer = setTimeout(() => { status.hidden = true; }, 3500);
+    ReportNotifications.show(message, {...options, undo: !!undo});
   }
 }
 """

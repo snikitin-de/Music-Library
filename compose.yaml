@@ -1,15 +1,14 @@
 ﻿services:
   music-library:
-    image: music-library:truenas
-    pull_policy: never
+    image: ${MUSIC_LIBRARY_IMAGE:-snikitinde/music-library:latest}
+    pull_policy: always
     restart: unless-stopped
     ports:
       - "8765:8765"
     environment:
       TZ: Europe/Moscow
-      MUSIC_LIBRARY_PATH: /music
+      MUSIC_LIBRARY_PATH: /music/Library
     volumes:
-      - /mnt/vault/music/Library:/music
+      - /mnt/vault/music:/music
       - /mnt/vault/apps/music-library/reports:/app/reports
       - /mnt/vault/apps/music-library/beets:/config/beets
-      - /mnt/vault/apps/music-library/beets-config.truenas.yaml:/app/beets-config.yaml:ro

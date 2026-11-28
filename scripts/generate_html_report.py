@@ -22,8 +22,12 @@ from mutagen.flac import Picture
 from mutagen.mp4 import MP4Cover
 
 from report_styles import REPORT_CSS
+from report_genres import GENRES_CSS, GENRES_JS
+from report_notifications import REPORT_NOTIFICATIONS_CSS, REPORT_NOTIFICATIONS_JS
+from report_preferences import PREFERENCES_JS
 from report_assets import ICON_LICENSE_NOTICE, FONT_LICENSE_NOTICE
-from report_controls import REPORT_CONTROLS_JS, REPORT_PANEL_LAYOUT_JS, page_actions_html
+from report_controls import REPORT_CONTROLS_JS, REPORT_PANEL_LAYOUT_JS, page_actions_html, scan_progress_panel
+from report_dialogs import REPORT_DIALOGS_JS, action_dialog_html, dialog_header_html
 from report_source import SOURCE_DIALOG_JS, source_dialog_html
 from report_pagination import REPORT_PAGINATION_JS
 from report_lyrics import REPORT_LYRICS_JS
@@ -31,6 +35,10 @@ from report_player import REPORT_PLAYER_JS
 from report_user_storage import REPORT_USER_STORAGE_JS
 from report_playback_panel import PLAYBACK_PANEL_JS, playback_panel_html
 from report_duplicates import REPORT_DUPLICATES_JS
+from report_identity import identity_page, IDENTITY_JS
+from report_storage import storage_page, STORAGE_JS, STORAGE_CSS
+from audio_identity import public_result, signature as identity_signature
+from identity_review import apply_review
 from report_playlists import PLAYLISTS_CONTROLS_HTML, PLAYLISTS_JS, PLAYLISTS_SIDEBAR_HTML, playlists_page_html
 from genre_rules import normalized_genres, normalize_genre_counts
 from scan_progress import ProgressWriter, progress_files
@@ -52,7 +60,8 @@ AUDIO_EXTENSIONS = {
     ".wma",
 }
 MANAGED_LIBRARY_FOLDER = "Library"
-MANAGED_STORAGE_FOLDERS = {"duplicates", "trash"}
+# Keep the legacy folder excluded until existing libraries are migrated.
+MANAGED_STORAGE_FOLDERS = {"quarantine", "duplicates", "trash", "corrected"}
 
 MAX_DISPLAY_TAG_LENGTH = 120
 LYRICS_FILE_EXTENSIONS = (".lrc", ".txt")
@@ -92,6 +101,7 @@ LUCIDE_ICON_NODES = {
     "circle-alert": '<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
     "triangle-alert": '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
     "trash": '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+    "archive": '<rect x="3" y="3" width="18" height="4" rx="1"/><path d="M5 7v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7M10 12h4"/>',
     "play": '<path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/>',
     "x": '<path d="m18 6-12 12M6 6l12 12"/>',
     "volume": '<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/>',
@@ -719,6 +729,10 @@ def analyze_library(library: Path | None, identity_report: Path | None = None, p
             }
         )
 
+    for track in tracks:
+        track['file_signature'] = identity_signature(Path(track['path']))
+        track['identity_mismatch'] = public_result(track)['status'] == 'mismatch'
+    identity_mismatches = sum(track['identity_mismatch'] for track in tracks)
     return {
         "enabled": True,
         "path": str(library),
@@ -1584,7 +1598,7 @@ def render_music_list(tracks: list[dict], duplicate_paths: set[str] | None = Non
             elif identity.get("source") == "shazamio":
                 source_label = "распознано Shazam"
             else:
-                source_label = f"уверенность {confidence}%"
+                source_label = f"сходство AcoustID: {float(identity.get('score', 0) or 0):.3f}"
             identity_warning = (
                 f'<div class="identity-warning">{lucide_icon("triangle-alert", "identity-warning-icon")} По аудиоотпечатку: '
                 f'<strong>{html.escape(recognized)}</strong> ({source_label}). '
@@ -1718,14 +1732,6 @@ def render_duplicate_track(item: dict, side: str, cover_info: dict | None, revie
       </article>'''
 
 
-def scan_progress_panel(panel_id: str) -> str:
-    return f'''<div class="source-progress" id="{panel_id}" hidden>
-        <div class="source-progress-caption"><strong data-scan-stage role="status"></strong><span data-scan-details></span></div>
-        <progress max="1" aria-label="Прогресс текущего этапа сканирования"></progress>
-        <div class="source-progress-file" data-scan-file></div>
-      </div>'''
-
-
 def render_page_heading(title: str, icon: str, detail_html: str = "") -> str:
     return f"""<div class="hero-layout">
         <div class="collection-art" aria-hidden="true">{lucide_icon(icon)}</div>
@@ -1741,9 +1747,18 @@ def render_html(payload: dict) -> str:
         "overview": "Моя медиатека",
         "musicSection": "Музыка",
         "duplicates": "Дубликаты",
+        "settings": "Настройки",
+        "mismatches": "Несоответствия",
+        "quarantine": "Карантин",
+        "trash": "Корзина",
     }
     summary = payload["summary"]
     library = payload["library"]
+    identity_rows = [public_result(track) for track in library.get('tracks',[])]
+    for track, row in zip(library.get('tracks',[]), identity_rows):
+        track['identity_mismatch'] = row['status'] == 'mismatch'
+    library['identity_mismatches'] = sum(row['status'] == 'mismatch' and not row.get('identity_dismissed') and not row.get('identity_duplicate') for row in identity_rows)
+    identity_checked = sum(bool(row.get('checked')) for row in identity_rows)
     top_artists = library.get("top_artists") or infer_top_artists_from_tracks(library.get("tracks", []))
     genres = collect_genres_from_tracks(library["tracks"]) if "tracks" in library else normalize_genre_counts(library.get("genres", {}))
     library["genres"] = genres
@@ -1763,6 +1778,7 @@ def render_html(payload: dict) -> str:
     cover_by_path, cover_by_name = build_cover_lookup(tracks)
     music_html = render_music_list(tracks, duplicate_paths, library_raw_path)
     groups_html = []
+    review_groups_html = []
     tracks_by_path = {path_lookup_key(track.get("path", "")): track for track in tracks}
 
     for group in payload["groups"]:
@@ -1815,11 +1831,11 @@ def render_html(payload: dict) -> str:
                 search_values.append(duplicate_search_text(path, tracks_by_path))
 
         group_subtitle = (
-            f"Возможный дубль · сравнений: {group['duplicates_count']}"
+            f"Спорное совпадение · сравнений: {group['duplicates_count']}"
             if group.get("review_only")
-            else f"Дублей: {group['duplicates_count']}"
+            else f"Лишних файлов: {group['duplicates_count']}"
         )
-        groups_html.append(
+        (review_groups_html if group.get('review_only') else groups_html).append(
             f"""
             <details class="group-card" data-group-name="{html.escape(group['name'])}" data-search="{html.escape(' '.join(search_values).lower())}" data-search-base="{html.escape((group['name'] + ' ' + duplicate_group_title(group, tracks_by_path)).lower())}" data-count="{group["duplicates_count"]}" data-review-only="{'yes' if group.get('review_only') else 'no'}">
               <summary class="group-header">
@@ -1829,7 +1845,7 @@ def render_html(payload: dict) -> str:
                   <div class="group-differences">{html.escape(' · '.join(group.get('formats', [])))}</div>
                   <div class="group-meta"><span class="group-file-count"></span><div class="group-subtitle">{group_subtitle}</div></div>
                 </div>
-                <span class="group-status">{'Возможный дубль' if group.get('review_only') else 'К разбору'}</span>
+                <span class="group-status">{'Спорное совпадение' if group.get('review_only') else 'К разбору'}</span>
                 {lucide_icon("chevron-down", "group-chevron")}
               </summary>
               <div class="group-body">{''.join(items_html)}</div>
@@ -1838,17 +1854,14 @@ def render_html(payload: dict) -> str:
         )
 
     duplicate_summary = f"""<p class="music-summary">
-          Групп дублей: <span id="duplicatePageGroupsMetric">{format_number(summary["groups"])}</span>
-          · Дублей: <span id="duplicatePageFilesMetric">{format_number(summary["duplicates"])}</span>
-          · Возможных дублей: <span id="duplicatePageReviewMetric">{format_number(summary.get("review_groups", 0))}</span>
+          Дублей: <span id="duplicatePageGroupsMetric">{format_number(summary["groups"])}</span>
         </p>"""
     music_actions = page_actions_html("musicActions", "Действия с музыкой", """
           <button id="tagVisible" type="button">Теги beets</button>
           <button id="shazamTagVisible" type="button">Теги Shazam</button>
           <button id="layoutVisible" type="button">Разложить по папкам</button>
           <button id="coverVisible" type="button">Найти обложки</button>
-          <button id="lyricsVisible" type="button">Найти тексты</button>
-          <button id="rescanLibrary" type="button">Пересканировать библиотеку</button>""")
+          <button id="lyricsVisible" type="button">Найти тексты</button>""")
     duplicate_actions = page_actions_html(
         "duplicateActions", "Действия с дублями",
         '<button id="findDuplicates" type="button">Найти дубли</button>',
@@ -1863,7 +1876,7 @@ def render_html(payload: dict) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{page_titles["overview"]}</title>
   <link rel="icon" type="image/svg+xml" href="{FAVICON_DATA_URI}#v={FAVICON_VERSION}">
-  <style>{REPORT_CSS}</style>
+  <style>{REPORT_CSS}{GENRES_CSS}{REPORT_NOTIFICATIONS_CSS}{STORAGE_CSS}</style>
   <noscript><style>.report-view[hidden] {{ display: block !important; }}</style></noscript>
 </head>
 <body>
@@ -1883,16 +1896,8 @@ def render_html(payload: dict) -> str:
       <details class="topbar-settings" id="reportSettings">
         <summary class="topbar-round" aria-label="Настройки" title="Настройки">{lucide_icon("sliders-horizontal")}</summary>
         <div class="topbar-settings-panel report-menu">
-          <button id="librarySource" type="button" aria-haspopup="dialog" aria-controls="sourceDialog" aria-label="Изменить источник музыки">
-            {lucide_icon("folder")}
-            <span>Источник музыки<small id="librarySourcePath" data-path="{library_path_html}" title="{library_path_html}">{library_path_html or "Выбрать папку"}</small></span>
-          </button>
-          <button id="processingModeNote" type="button" data-mode="dry-run" aria-pressed="false" aria-live="polite" aria-label="Режим применения изменений" aria-describedby="processingModeDetail" title="Переключить на применение изменений">
-            {lucide_icon("circle-alert")}
-            <span><strong id="processingModeTitle">Режим проверки</strong><small id="processingModeDetail">Изменения и удаление отключены</small></span>
-          </button>
-          <button id="exportPlayerBackup" type="button">{lucide_icon("download")} Экспорт плейлистов и истории</button>
-          <button id="importPlayerBackup" type="button">{lucide_icon("upload")} Импорт плейлистов и истории</button>
+          <button id="rescanLibrary" type="button">{lucide_icon("search")} Пересканировать библиотеку</button>
+          <button id="openSettings" type="button" aria-controls="settings">{lucide_icon("sliders-horizontal")} Настройки</button>
         </div>
       </details>
     </header>
@@ -1924,6 +1929,15 @@ def render_html(payload: dict) -> str:
           {lucide_icon("files", "nav-icon")}
           <span>{page_titles["duplicates"]}</span>
         </a>
+        <a href="#mismatches" aria-label="Несоответствия" title="Несоответствия">
+          {lucide_icon("triangle-alert", "nav-icon")}<span>Несоответствия</span>
+        </a>
+        <a href="#quarantine" aria-label="Карантин" title="Карантин">
+          {lucide_icon("archive", "nav-icon")}<span>Карантин</span>
+        </a>
+        <a href="#trash" aria-label="Корзина" title="Корзина">
+          {lucide_icon("trash", "nav-icon")}<span>Корзина</span>
+        </a>
       </nav>
       {PLAYLISTS_SIDEBAR_HTML}
     </aside>
@@ -1940,8 +1954,8 @@ def render_html(payload: dict) -> str:
         <div class="metric"><span class="metric-icon">{lucide_icon("users")}</span><span class="metric-label">Исполнителей</span><strong>{format_number(library.get("artists"))}</strong></div>
         <div class="metric"><span class="metric-icon">{lucide_icon("image")}</span><span class="metric-label">С обложкой</span><strong>{format_number(library.get("files_with_cover"))}</strong></div>
         <div class="metric"><span class="metric-icon">{lucide_icon("file-text")}</span><span class="metric-label">С текстом</span><strong>{format_number(library.get("files_with_lyrics"))}</strong></div>
-        <div class="metric metric-alert"><span class="metric-icon">{lucide_icon("copy-check")}</span><span class="metric-label">Дублей</span><strong id="duplicateMetric">{format_number(summary["duplicates"])}</strong></div>
-        <div class="metric"><span class="metric-icon">{lucide_icon("circle-alert")}</span><span class="metric-label">Возможные дубли</span><strong id="reviewGroupsMetric">{format_number(summary.get("review_groups", 0))}</strong></div>
+        <div class="metric metric-alert"><span class="metric-icon">{lucide_icon("copy-check")}</span><span class="metric-label">Дублей</span><strong id="duplicateMetric">{format_number(summary["groups"])}</strong></div>
+        <div class="metric"><span class="metric-icon">{lucide_icon("circle-alert")}</span><span class="metric-label">Спорные совпадения</span><strong id="reviewGroupsMetric">{format_number(summary.get("review_groups", 0))}</strong></div>
       </div>
     </section>
 
@@ -1950,12 +1964,12 @@ def render_html(payload: dict) -> str:
       <section class="panel summary-panel">
         <h2>Сводка</h2>
         <div class="panel-body note summary-main">
-          Групп дублей: <strong id="duplicateGroupsMetric">{format_number(summary["groups"])}</strong><br>
-          Файлов, предлагаемых в карантин: <strong id="duplicateFilesMetric">{format_number(summary["duplicates"])}</strong><br>
-          Групп возможных дублей: <strong id="reviewGroupsSummaryMetric">{format_number(summary.get("review_groups", 0))}</strong><br>
+          Дублей: <strong id="duplicateGroupsMetric">{format_number(summary["groups"])}</strong><br>
+          Спорных совпадений: <strong id="reviewGroupsSummaryMetric">{format_number(summary.get("review_groups", 0))}</strong><br>
           Файлов с обложкой: <strong>{format_number(library.get("files_with_cover"))}</strong><br>
           Файлов с текстом песни: <strong>{format_number(library.get("files_with_lyrics"))}</strong><br>
           Не совпадает с аудиоотпечатком: <strong>{format_number(library.get("identity_mismatches", 0))}</strong><br>
+          Проверено по звуку: <strong>{format_number(identity_checked)} из {format_number(len(identity_rows))}</strong><br>
           Нечитаемых аудиофайлов: <strong>{format_number(library.get("unreadable_files"))}</strong>
         </div>
         <div class="panel-body">
@@ -2019,19 +2033,8 @@ def render_html(payload: dict) -> str:
     <header class="header">
       {render_page_heading(page_titles["duplicates"], "files", duplicate_summary)}
     </header>
-    <div class="search-control page-search is-empty">
-      {lucide_icon("search", "search-icon")}
-      <input id="duplicateSearch" type="search" placeholder=" " aria-label="Поиск по дублям">
-      <span class="search-placeholder" aria-hidden="true">Поиск: исполнитель, альбом, трек</span>
-    </div>
+    {render_track_search("duplicateSearch", "cards", "Поиск по дублям")}
     {duplicate_actions}
-    <div class="toolbar duplicate-toolbar">
-      <select id="duplicateFilter" aria-label="Фильтр групп дублей">
-        <option value="all">Все группы</option>
-        <option value="duplicates">Дубли</option>
-        <option value="review">Возможные дубли</option>
-      </select>
-    </div>
     <div class="quarantine-panel scan-panel" id="duplicateScanPanel">
       <p id="duplicateScanStatus" role="status"></p>
       <span class="copy-status" id="duplicateScanCopyStatus"></span>
@@ -2051,6 +2054,55 @@ def render_html(payload: dict) -> str:
         render_track_search("playlistTrackSearch", "playlistTracks", "Поиск в плейлисте"),
         render_music_table("playlistTracks", "Треки плейлиста"),
     )}
+    {identity_page(library.get('tracks',[]),
+        render_page_heading(page_titles['mismatches'], 'triangle-alert', '<p class="music-summary" id="identityMetrics" aria-live="polite"></p>'),
+        render_track_search('identitySearch','identityList','Поиск по несоответствиям'), ''.join(review_groups_html))}
+    {storage_page('quarantine', page_titles['quarantine'],
+        render_page_heading(page_titles['quarantine'], 'archive', '<p class="music-summary" id="quarantineMetrics" aria-live="polite"></p>'),
+        render_track_search('quarantineSearch','quarantineList','Поиск в карантине'))}
+    {storage_page('trash', page_titles['trash'],
+        render_page_heading(page_titles['trash'], 'trash', '<p class="music-summary" id="trashMetrics" aria-live="polite"></p>'),
+        render_track_search('trashSearch','trashList','Поиск в корзине'))}
+    <section class="report-view settings-page" data-page="settings" id="settings" aria-labelledby="settingsTitle" hidden>
+      <h1 id="settingsTitle" tabindex="-1">Настройки</h1>
+      <section class="settings-section" aria-labelledby="settingsLibraryTitle">
+        <h2 id="settingsLibraryTitle">Медиатека</h2>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <h3>Источник музыки</h3>
+            <p id="librarySourcePath" data-path="{library_path_html}" title="{library_path_html}">{library_path_html or "Папка не выбрана"}</p>
+          </div>
+          <button class="settings-action" id="librarySource" type="button" aria-haspopup="dialog" aria-controls="sourceDialog" aria-label="Изменить источник музыки">Изменить</button>
+        </div>
+      </section>
+      <section class="settings-section" aria-labelledby="settingsProcessingTitle">
+        <h2 id="settingsProcessingTitle">Обработка файлов</h2>
+        <div class="settings-row">
+          <div class="settings-copy" aria-live="polite">
+            <h3 id="processingModeTitle">Режим проверки</h3>
+            <p id="processingModeDetail">Изменения и удаление отключены</p>
+          </div>
+          <button class="settings-switch" id="processingModeNote" type="button" data-mode="dry-run" aria-pressed="false" aria-label="Режим применения изменений" aria-describedby="processingModeDetail" title="Переключить на применение изменений"><span aria-hidden="true"></span></button>
+        </div>
+      </section>
+      <section class="settings-section" aria-labelledby="settingsBackupTitle">
+        <h2 id="settingsBackupTitle">Плейлисты и история</h2>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <h3>Экспорт плейлистов и истории</h3>
+            <p>Сохраните резервную копию, чтобы перенести или восстановить свою коллекцию плейлистов.</p>
+          </div>
+          <button class="settings-action" id="exportPlayerBackup" type="button">Экспортировать</button>
+        </div>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <h3>Импорт плейлистов и истории</h3>
+            <p>Добавьте плейлисты и историю прослушиваний из сохранённой резервной копии.</p>
+          </div>
+          <button class="settings-action" id="importPlayerBackup" type="button" aria-haspopup="dialog" aria-controls="importPlayerBackupDialog">Импортировать</button>
+        </div>
+      </section>
+    </section>
   </div>
     </div>
     </main>
@@ -2085,9 +2137,9 @@ def render_html(payload: dict) -> str:
   </div>
 
   <script id="payload" type="application/json">{html.escape(json_payload)}</script>
-  <dialog class="playlist-dialog" id="importPlayerBackupDialog" aria-labelledby="importPlayerBackupTitle">
+  <dialog class="app-dialog playlist-dialog" id="importPlayerBackupDialog" aria-labelledby="importPlayerBackupTitle">
     <form id="importPlayerBackupForm">
-      <h2 id="importPlayerBackupTitle">Импорт плейлистов и истории</h2>
+      {dialog_header_html('importPlayerBackupTitle','Импорт плейлистов и истории','cancelPlayerBackup')}
       <label for="playerBackupFile">Файл резервной копии</label>
       <input id="playerBackupFile" type="file" accept=".json,application/json" required>
       <p class="playlist-hint" id="importPlayerBackupError" role="status"></p>
@@ -2098,10 +2150,15 @@ def render_html(payload: dict) -> str:
     </form>
   </dialog>
   {source_dialog_html(lucide_icon("x"))}
+  {action_dialog_html(lucide_icon("x"))}
   <script id="fontLicense" type="text/plain">{html.escape(FONT_LICENSE_NOTICE)}</script>
   <script id="chartLicense" type="text/plain">{html.escape(PLOTLY_LICENSE)}</script>
   <script id="plotlyLibrary">{PLOTLY_JS}</script>
   <script id="reportControls">{REPORT_CONTROLS_JS}{REPORT_PANEL_LAYOUT_JS}</script>
+  <script id="reportNotifications">{REPORT_NOTIFICATIONS_JS}</script>
+  <script id="reportPreferences">{PREFERENCES_JS}</script>
+  <script id="reportGenres">{GENRES_JS}</script>
+  <script id="reportDialogs">{REPORT_DIALOGS_JS}</script>
   <script id="reportSource">{SOURCE_DIALOG_JS}</script>
   <script id="reportCharts">{REPORT_CHARTS_JS}</script>
   <script id="reportPagination">{REPORT_PAGINATION_JS}</script>
@@ -2111,8 +2168,11 @@ def render_html(payload: dict) -> str:
   <script id="reportPlaybackPanel">{PLAYBACK_PANEL_JS}</script>
   <script id="reportDuplicates">{REPORT_DUPLICATES_JS}</script>
   <script id="reportPlaylists">{PLAYLISTS_JS}</script>
+  <script id="reportIdentity">{IDENTITY_JS}</script>
+  <script id="reportStorage">{STORAGE_JS}</script>
   <script>
     let cards = Array.from(document.getElementById('duplicateCardSource').content.querySelectorAll('.group-card'));
+    cards.push(...document.getElementById('identityReviewSource').content.querySelectorAll('.group-card'));
     let musicCards = Array.from(document.getElementById('musicCardSource').content.querySelectorAll('.music-card'));
     const musicList = document.getElementById('musicList');
     const musicSortButtons = musicList.querySelectorAll('[data-music-sort]');
@@ -2123,13 +2183,13 @@ def render_html(payload: dict) -> str:
     const musicGenreFilters = document.getElementById('musicGenreFilters');
     const musicGenrePrevious = document.getElementById('musicGenrePrevious');
     const musicGenreNext = document.getElementById('musicGenreNext');
+    const musicGenreRail = setupWholeGenreRail(musicGenreFilters,musicGenrePrevious,musicGenreNext);
     const musicNumber = new Intl.NumberFormat('ru');
     const musicPlural = new Intl.PluralRules('ru');
     let musicGenre = '';
     const musicSearch = document.getElementById('musicSearch');
     const musicPageSearch = document.getElementById('musicPageSearch');
     const duplicateSearch = document.getElementById('duplicateSearch');
-    const duplicateFilter = document.getElementById('duplicateFilter');
     const musicEmpty = document.getElementById('musicEmpty');
     const quarantinePanel = document.getElementById('quarantinePanel');
     const copyStatus = document.getElementById('copyStatus');
@@ -2175,11 +2235,13 @@ def render_html(payload: dict) -> str:
     const sharedUI = Object.fromEntries(['globalPlayer', 'globalAudio', 'globalPlay', 'globalPrevious', 'globalNext', 'globalShuffle', 'globalRepeat', 'globalCover', 'globalCoverPlaceholder', 'globalTitle', 'globalArtist', 'globalCurrent', 'globalDuration', 'globalSeek', 'globalSeekWrap', 'globalMute', 'globalVolume', 'globalVolumeWrap', 'globalLyrics', 'globalPlaybackError'].map(id => [id, document.getElementById(id)]));
     let cardPlaybackKey = '';
     let playbackContext = 'music';
+    let storageViews = {{}};
     let playingPlaylistId = '';
     let playbackPanel;
     let playbackSession;
     const reportLibraryPath = document.getElementById('librarySourcePath').dataset.path;
     const libraryKey = normalizePathForCompare(reportLibraryPath) || location.pathname;
+    const reportPreferences = new ReportPreferences(libraryKey);
     const userStorage = new ReportLibraryStorage(libraryKey);
     const musicCardByPath = new Map(musicCards.map(card => [normalizePathForCompare(card.dataset.filePath), card]));
     const trackCardForPath = path => musicCardByPath.get(normalizePathForCompare(path));
@@ -2201,6 +2263,9 @@ def render_html(payload: dict) -> str:
 
     function trackForPath(path, source = null) {{
       const card = trackCardForPath(path) || source?.closest('.duplicate-track');
+      if(!card){{
+        for(const view of Object.values(storageViews)){{const row=view.findRow(path);if(row)return view.track(row);}}
+      }}
       const lyrics = card?.querySelector('.lyrics-button');
       const name = card?.querySelector('.music-title')?.textContent || path.split(/[\\\\/]/).pop();
       return {{path, name, title: lyrics?.dataset.lyricsTitle || name.replace(/\\.[^.]+$/, ''),
@@ -2208,15 +2273,18 @@ def render_html(payload: dict) -> str:
     }}
 
     function updatePlaybackQueue() {{
+      if(['quarantine','trash'].includes(playbackContext)){{
+        playback.setQueue(storageViews[playbackContext]?.playableTracks()||[],playbackContext);return;
+      }}
       const tracks = playbackContext === 'music'
         ? musicCards.filter(card => !card.hidden)
-        : cards.filter(card => !card.hidden).flatMap(card => Array.from(card.querySelectorAll('.duplicate-track')));
+        : cards.filter(card => !card.hidden && (card.dataset.reviewOnly==='yes') === (playbackContext==='mismatches')).flatMap(card => Array.from(card.querySelectorAll('.duplicate-track')));
       playback.setQueue(tracks.map(card => trackForPath(card.dataset.filePath, card)), playbackContext);
     }}
 
     function playReportTrack(card, restart = false) {{
       if (!card) return;
-      playbackContext = card.matches('.duplicate-track') ? 'duplicates' : 'music';
+      playbackContext = card.matches('.duplicate-track') ? (card.closest('#mismatches')?'mismatches':'duplicates') : 'music';
       updatePlaybackQueue();
       const track = trackForPath(card.dataset.filePath, card);
       return restart ? playback.start(track) : playback.toggle(track);
@@ -2277,7 +2345,8 @@ def render_html(payload: dict) -> str:
       const key = (playback.track?.path || '') + ':' + playing;
       if (key === cardPlaybackKey) return;
       cardPlaybackKey = key;
-      document.querySelectorAll('.music-card, .duplicate-track').forEach(updatePlayingCard);
+      document.querySelectorAll('.music-card, .duplicate-track, .identity-card').forEach(updatePlayingCard);
+      if(typeof storageViews!=='undefined')Object.values(storageViews).forEach(view=>view.syncPlaying());
     }}
 
     function updateGlobalPlayer() {{
@@ -2354,7 +2423,7 @@ def render_html(payload: dict) -> str:
     const musicPager = new ReportPagedList(musicList, document.getElementById('musicPagination'), document.getElementById('musicSection'), bindCardControls);
     const duplicatePager = new ReportPagedList(document.getElementById('cards'), document.getElementById('duplicatePagination'), document.getElementById('duplicates'), bindCardControls);
     const musicCollator = new Intl.Collator('ru', {{ numeric: true, sensitivity: 'base' }});
-    duplicatePager.setItems(cards);
+    duplicatePager.setItems(cards.filter(card=>card.dataset.reviewOnly!=='yes'));
     const playlists = new ReportPlaylists({{
       libraryPath: reportLibraryPath,
       reportTitle: pageTitles.overview,
@@ -2388,14 +2457,47 @@ def render_html(payload: dict) -> str:
       sortTrackTable,
       formatTrackSummary,
     }});
+    const identityReview = new ReportIdentity({{
+      libraryKey,
+      rows: JSON.parse(document.getElementById('identityData').textContent),
+      play: path => playReportTrack(trackCardForPath(path)),
+      mode: selectedMode,
+      syncPlayback: () => document.querySelectorAll('.identity-card').forEach(updatePlayingCard),
+      notify: message => playlists.notify(message),
+      notifyAfterReload: message => ReportNotifications.showOnNextLoad(message),
+      preferences: reportPreferences,
+      groups: () => cards.filter(card=>card.dataset.reviewOnly==='yes'),
+      bindGroup: bindCardControls,
+      onGroupsChanged: () => {{if(playbackContext==='mismatches')updatePlaybackQueue();}},
+      release: releaseAudioStreams,
+      afterMove: refreshAfterFileMove,
+    }});
+    storageViews = Object.fromEntries(['quarantine','trash'].map(storage=>[storage,new ReportStorage({{
+      storage,title:pageTitles[storage],mode:selectedMode,notify:(message,options)=>playlists.notify(message,null,options),
+      play:(track,queue)=>{{playbackContext=storage;playback.setQueue(queue,storage);return playback.toggle(track);}},
+      playbackState:()=>({{path:playback.track?.path||'',playing:!playback.audio.paused&&!playback.audio.ended}}),
+      onTracksChanged:view=>{{
+        if(playbackContext===storage){{
+          playback.setQueue(view.playableTracks(),storage);
+          const row=view.findRow(playback.track?.path);if(row)playback.refresh(view.track(row));
+        }}
+        playbackPanel?.refresh();
+      }},
+      // Clear aliases as well as direct file paths before changing stored audio.
+      release:()=>releaseAudioStreams(),
+    }})]));
     playbackPanel = new ReportPlaybackPanel(playback, {{
       libraryKey,
       storage: userStorage,
-      resolveTrack: path => trackCardForPath(path) ? trackForPath(path) : null,
-      playHistoryTrack: path => playReportTrack(trackCardForPath(path), true),
+      resolveTrack: path => trackCardForPath(path)||Object.values(storageViews).some(view=>view.findRow(path)) ? trackForPath(path) : null,
+      playHistoryTrack: path => {{
+        const view=Object.values(storageViews).find(view=>view.findRow(path));
+        if(view){{playbackContext=view.storage;playback.setQueue(view.playableTracks(),view.storage);return playback.start(view.track(view.findRow(path)));}}
+        return playReportTrack(trackCardForPath(path), true);
+      }},
       sourceName: () => playbackContext === 'playlist'
         ? playlists.items.find(item => item.id === playingPlaylistId)?.name
-        : pageTitles[playbackContext === 'music' ? 'musicSection' : 'duplicates'],
+        : pageTitles[playbackContext === 'music' ? 'musicSection' : playbackContext],
     }});
     if (userStorage.server) {{
       playbackSession = new ReportSessionStorage(userStorage, playback, () => playlists.notify('Не удалось сохранить сеанс плеера.'));
@@ -2405,10 +2507,12 @@ def render_html(payload: dict) -> str:
       window.addEventListener('pagehide', () => playbackSession.progress(true));
     }}
 
-    function restorePlaybackSession(session) {{
+    async function restorePlaybackSession(session) {{
+      const storage=['quarantine','trash'].includes(session.scope)?storageViews[session.scope]:null;
+      if(storage){{await storage.load();if(playback.track)return;}}
       const duplicateTracks = new Map();
-      if (session.scope === 'duplicates') {{
-        for (const group of cards) {{
+      if (['duplicates','mismatches'].includes(session.scope)) {{
+        for (const group of cards.filter(card=>(card.dataset.reviewOnly==='yes') === (session.scope==='mismatches'))) {{
           for (const card of group.querySelectorAll('.duplicate-track')) {{
             duplicateTracks.set(normalizePathForCompare(card.dataset.filePath), card);
           }}
@@ -2422,10 +2526,11 @@ def render_html(payload: dict) -> str:
         const members = new Set(playlist.tracks.map(track => normalizePathForCompare(track.path)));
         session = {{...session, source: session.source.filter(path => members.has(normalizePathForCompare(path)))}};
       }} else {{
-        playbackContext = session.scope === 'duplicates' ? 'duplicates' : 'music';
+        playbackContext = ['duplicates','mismatches','quarantine','trash'].includes(session.scope) ? session.scope : 'music';
         if (session.scope.startsWith('playlist:')) session = {{...session, source: [], anchor: ''}};
       }}
       playback.restore(session, saved => {{
+        if(storage){{const row=storage.findRow(saved.path);return row?{{...storage.track(row),...saved,path:row.path}}:null;}}
         const card = trackCardForPath(saved.path) || duplicateTracks.get(normalizePathForCompare(saved.path));
         return card ? {{...saved, ...trackForPath(card.dataset.filePath, card)}} : null;
       }});
@@ -2439,7 +2544,7 @@ def render_html(payload: dict) -> str:
           playlists.applyItems(saved.playlists);
           playbackPanel.applyHistory(saved.history);
           if (!playback.track && !playback.manualQueue.length && saved.session) {{
-            restorePlaybackSession(saved.session);
+            await restorePlaybackSession(saved.session);
             restored = saved.session;
           }}
           if (saved.migrationFailed) playlists.notify('Не удалось перенести данные браузера. Экспортируйте их из автономного отчёта.');
@@ -2454,7 +2559,7 @@ def render_html(payload: dict) -> str:
 
     function activatePage(requestedId) {{
       const playlist = playlists.playlistForPage(requestedId);
-      const id = playlist ? 'playlist' : ['overview', 'musicSection', 'duplicates'].includes(requestedId) ? requestedId : 'overview';
+      const id = playlist ? 'playlist' : ['overview', 'musicSection', 'duplicates', 'settings', 'mismatches', 'quarantine', 'trash'].includes(requestedId) ? requestedId : 'overview';
       reportPages.forEach(page => {{ page.hidden = page.dataset.page !== id; }});
       pageLinks.forEach(link => {{
         const isActive = link.getAttribute('href') === '#' + id;
@@ -2465,11 +2570,14 @@ def render_html(payload: dict) -> str:
       if (!playlist) document.title = id === 'overview' ? pageTitles.overview : pageTitles[id] + ' — ' + pageTitles.overview;
       if (!playlist && requestedId !== id) history.replaceState(null, '', '#overview');
       reportSettings.open = false;
+      reportSettings.classList.toggle('active', id === 'settings');
       closeLyricsModal();
       appWorkspace.scrollTop = 0;
       window.scrollTo(0, 0);
       if (id === 'musicSection') musicPager.activate();
       if (id === 'duplicates') duplicatePager.activate();
+      if (storageViews[id])void storageViews[id].activate();
+      if (id === 'settings') document.getElementById('settingsTitle').focus({{preventScroll: true}});
       playlists.show(playlist);
       window.dispatchEvent(new Event('report-page-change'));
     }}
@@ -2481,6 +2589,7 @@ def render_html(payload: dict) -> str:
 
     function toggleProcessingMode() {{
       processingModeNote.dataset.mode = selectedMode() === 'dry-run' ? 'real' : 'dry-run';
+      reportPreferences.set('processing_mode',selectedMode());
       updateOperationStatus();
     }}
 
@@ -2646,14 +2755,14 @@ def render_html(payload: dict) -> str:
             : `${{item.artist || '—'}} — ${{item.title || '—'}} [${{item.kind === 'synced' ? 'LRC' : 'обычный текст'}}]`;
           return `${{index + 1}}. ${{details}}`;
         }}).join('\\n');
-        const answer = window.prompt(`Найдены варианты ${{label}}:\n\n${{choices}}\n\nВведите номер кандидата:`, '1');
+        const answer = await ReportDialog.prompt(`Найдены варианты ${{label}}:\n\n${{choices}}`, {{title:'Выбрать вариант',inputLabel:'Номер варианта',defaultValue:'1',confirmText:'Выбрать'}});
         if (answer === null) {{ setCardStatus(card, '', 'Сохранение отменено.'); return; }}
         const index = Number.parseInt(answer, 10) - 1;
         if (!Number.isInteger(index) || !candidates[index]) throw new Error('Выбран неверный номер кандидата.');
         const selected = candidates[index];
         if (kind === 'cover' && selected.preview_url) window.open(selected.preview_url, '_blank', 'noopener');
         const preview = kind === 'lyrics' && selected.preview ? `\n\n${{selected.preview.slice(0, 700)}}` : '';
-        if (!window.confirm(`Сохранить выбранный вариант рядом с аудиофайлом? Аудиофайл изменён не будет.${{preview}}`)) {{
+        if (!await ReportDialog.confirm(`Сохранить выбранный вариант рядом с аудиофайлом? Аудиофайл изменён не будет.${{preview}}`, {{title:'Сохранить выбранный вариант?',confirmText:'Сохранить'}})) {{
           setCardStatus(card, '', 'Сохранение отменено.'); return;
         }}
         const saveResponse = await fetch('/api/enrichment/save', {{
@@ -2687,22 +2796,23 @@ def render_html(payload: dict) -> str:
         .filter(card => !card.hidden)
         .map(card => card.querySelector(`.enrichment-button[data-kind="${{kind}}"]`))
         .filter(button => button && !button.disabled);
-      const label = kind === 'cover' ? '???????' : '???????';
+      const label = kind === 'cover' ? 'обложек' : 'текстов';
       if (!buttons.length) {{
-        operationStatus.textContent = `??? ?????? ${{label}} ??? ?????????? ?????? ? ??????? ???????.`;
+        playlists.notify(`Нет файлов для поиска ${{label}} по текущему фильтру.`);
         return;
       }}
-      if (!window.confirm(`????????? ???????????????? ????? ${{label}} ??? ??????????????? ??????: ${{buttons.length}}? ??? ??????? ?????????? ???????? ??????????? ?????????????.`)) return;
+      if (!await ReportDialog.confirm(`Начать поиск для отфильтрованных файлов: ${{buttons.length}}? Для каждого файла потребуется подтверждение сохранения.`, {{title:'Найти обложки или тексты?',confirmText:'Начать поиск'}})) return;
       coverVisible.disabled = true;
       lyricsVisible.disabled = true;
-      operationStatus.textContent = `??? ???????? ${{label}}. ??????: ${{buttons.length}}...`;
+      operationStatus.textContent = `Ищу варианты ${{label}}. Файлов: ${{buttons.length}}…`;
       try {{
         for (let index = 0; index < buttons.length; index += 1) {{
-          operationStatus.textContent = `????? ${{label}}: ${{index + 1}} ?? ${{buttons.length}}.`;
+          operationStatus.textContent = `Поиск ${{label}}: ${{index + 1}} из ${{buttons.length}}.`;
           await searchAndSaveEnrichment(buttons[index]);
         }}
-        operationStatus.textContent = `????? ${{label}} ????????. ?????????? ??????: ${{buttons.length}}.`;
+        playlists.notify(`Поиск ${{label}} завершён. Обработано файлов: ${{buttons.length}}.`);
       }} finally {{
+        operationStatus.textContent = '';
         coverVisible.disabled = false;
         lyricsVisible.disabled = false;
       }}
@@ -2726,6 +2836,11 @@ def render_html(payload: dict) -> str:
       if (!status || !text) return;
 
       status.classList.remove('running', 'done', 'error');
+      if (state !== 'running') {{
+        status.classList.remove('visible');text.textContent='';
+        if(message)playlists.notify(message);
+        return;
+      }}
       status.classList.add('visible');
       if (state) status.classList.add(state);
       text.textContent = message || '';
@@ -2743,6 +2858,11 @@ def render_html(payload: dict) -> str:
       if (!status || !text) return;
 
       status.classList.remove('running', 'done', 'error');
+      if (state !== 'running') {{
+        status.classList.remove('visible');text.textContent='';
+        if(message)playlists.notify(message);
+        return;
+      }}
       status.classList.add('visible');
       if (state) status.classList.add(state);
       text.textContent = message || '';
@@ -2772,6 +2892,7 @@ def render_html(payload: dict) -> str:
       refreshMusicOverview();
       applyMusicFilters();
       playlists.renderPage();
+      identityReview.scheduleRefresh();
     }}
 
     function refreshGroupAfterComparisonRemoval(group) {{
@@ -2790,7 +2911,7 @@ def render_html(payload: dict) -> str:
         comparison.querySelectorAll('.keep td[data-quality]').forEach(cell => cell.classList.toggle('quality-better', advantages.has(cell.dataset.quality)));
       }});
       const subtitle = group.querySelector('.group-subtitle');
-      if (subtitle) subtitle.textContent = group.dataset.reviewOnly === 'yes' ? `Возможный дубль · сравнений: ${{duplicates.length}}` : `Дублей: ${{duplicates.length}}`;
+      if (subtitle) subtitle.textContent = group.dataset.reviewOnly === 'yes' ? `Спорное совпадение · сравнений: ${{duplicates.length}}` : `Лишних файлов: ${{duplicates.length}}`;
       ReportDuplicates.refresh(group);
     }}
 
@@ -2817,16 +2938,14 @@ def render_html(payload: dict) -> str:
       groupsToRefresh.forEach(refreshGroupAfterComparisonRemoval);
       applyDuplicateFilters(false);
       updateDuplicateSummaryCounts();
-      document.getElementById('empty').classList.toggle('visible', cards.filter(card => !card.hidden).length === 0);
+      identityReview.render();
     }}
 
     function updateDuplicateSummaryCounts() {{
       const duplicateGroups = cards.filter(card => card.dataset.reviewOnly !== 'yes');
-      const duplicates = duplicateGroups.reduce((count, card) => count + card.querySelectorAll('.duplicate-track.move').length, 0);
       const metrics = [
-        [['duplicateMetric', 'duplicateFilesMetric', 'duplicatePageFilesMetric'], duplicates],
-        [['duplicateGroupsMetric', 'duplicatePageGroupsMetric'], duplicateGroups.length],
-        [['reviewGroupsMetric', 'reviewGroupsSummaryMetric', 'duplicatePageReviewMetric'], cards.length - duplicateGroups.length],
+        [['duplicateMetric', 'duplicateGroupsMetric', 'duplicatePageGroupsMetric'], duplicateGroups.length],
+        [['reviewGroupsMetric', 'reviewGroupsSummaryMetric'], cards.length - duplicateGroups.length],
       ];
       metrics.forEach(([ids, count]) => {{
         const formatted = count.toLocaleString('ru-RU').replace(/\u00a0/g, ' ');
@@ -2976,6 +3095,7 @@ def render_html(payload: dict) -> str:
         if (normalizePathForCompare(previousPath) === normalizePathForCompare(path)) playback.refresh(current);
         else playback.select(current);
       }}
+      identityReview.scheduleRefresh();
     }}
 
     async function runMusicOperation(action, files, scope, sourceButton = null) {{
@@ -2989,18 +3109,18 @@ def render_html(payload: dict) -> str:
           ? 'Не удалось определить файл этой записи.'
           : 'Нет файлов для обработки по текущему фильтру.';
         if (useCardStatus) setCardStatus(sourceCard, 'error', message);
-        else operationStatus.textContent = message;
+        else playlists.notify(message);
         return;
       }}
 
       if (scope === 'single' && uniqueFiles.length !== 1) {{
-        operationStatus.textContent = 'Ошибка: операция одной карточки получила больше одного файла.';
+        playlists.notify('Ошибка: операция одной карточки получила больше одного файла.');
         return;
       }}
 
       let confirmationToken = '';
       if (action === 'shazam-tag') {{
-        const approved = window.confirm('Для распознавания будет отправлен аудиоотпечаток в неофициальный Shazam. Продолжить?');
+        const approved = await ReportDialog.confirm('Для распознавания будет отправлен аудиоотпечаток в неофициальный Shazam. Продолжить?', {{title:'Распознать музыку?',confirmText:'Продолжить'}});
         if (!approved) return;
         confirmationToken = 'ALLOW_SHAZAM_LOOKUP';
       }}
@@ -3009,7 +3129,7 @@ def render_html(payload: dict) -> str:
         const question = action === 'shazam-tag'
           ? `Записать теги Shazam в: ${{targetText}}? Старые теги будут сохранены в журнале.`
           : `Запустить реальную обработку для: ${{targetText}}?`;
-        if (!window.confirm(question)) return;
+        if (!await ReportDialog.confirm(question, {{title:'Применить изменения?',confirmText:'Применить'}})) return;
         if (action === 'shazam-tag') confirmationToken = 'APPLY_SHAZAM_TAGS';
         if (action === 'identity-correction') confirmationToken = 'APPLY_IDENTITY_CORRECTION';
       }}
@@ -3042,16 +3162,18 @@ def render_html(payload: dict) -> str:
         }}
         if (!response.ok || !result.ok) throw new Error(result.error || 'Команда не выполнена');
 
-        operationStatus.textContent = result.message || 'Операция завершена.';
+        if (!useCardStatus) playlists.notify(result.message || 'Операция завершена.');
+        if (mode === 'real') identityReview.scheduleRefresh();
         if (mode === 'real' && ['layout', 'shazam-tag'].includes(action)) {{
           await playlists.replacePaths((result.items || []).filter(item =>
             item.source && item.destination && (item.status === 'moved' || action === 'shazam-tag')));
         }}
-        if (mode === 'real' && result.reload) setTimeout(() => window.location.reload(), 900);
+        if (mode === 'real' && result.reload) {{ReportNotifications.showOnNextLoad(result.message || 'Операция завершена.');window.location.reload();}}
       }} catch (error) {{
         if (useCardStatus) setCardStatus(sourceCard, 'error', error.message || String(error));
-        operationStatus.textContent = error.message || String(error);
+        else playlists.notify(error.message || String(error));
       }} finally {{
+        operationStatus.textContent = '';
         setMusicActionDisabled(false, useCardStatus ? sourceCard : null);
       }}
     }}
@@ -3101,22 +3223,11 @@ def render_html(payload: dict) -> str:
     }}
 
     function updateMusicGenreArrows() {{
-      const {{ scrollLeft, scrollWidth, clientWidth }} = musicGenreFilters;
-      const focused = document.activeElement;
-      musicGenrePrevious.hidden = scrollLeft <= 1;
-      musicGenreNext.hidden = scrollWidth - clientWidth - scrollLeft <= 1;
-      if (focused === musicGenrePrevious && musicGenrePrevious.hidden && !musicGenreNext.hidden) {{
-        musicGenreNext.focus();
-      }} else if (focused === musicGenreNext && musicGenreNext.hidden && !musicGenrePrevious.hidden) {{
-        musicGenrePrevious.focus();
-      }}
+      musicGenreRail.refresh();
     }}
 
     function turnMusicGenrePage(direction) {{
-      const rail = musicGenreFilters;
-      const edgeSpace = parseFloat(getComputedStyle(rail).scrollPaddingInlineStart);
-      const pageWidth = Math.max(1, rail.clientWidth - 2 * edgeSpace);
-      rail.scrollBy({{ left: direction * pageWidth }});
+      musicGenreRail.turn(direction);
     }}
 
     function formatTrackSummary(rows) {{
@@ -3191,16 +3302,14 @@ def render_html(payload: dict) -> str:
     }}
 
     function applyDuplicateFilters(reset = true) {{
-      updateSearchPlaceholder(duplicateSearch);
       const value = duplicateSearch.value.trim().toLowerCase();
-      cards.forEach(card => {{
-        const review = card.dataset.reviewOnly === 'yes';
-        const statusMatches = duplicateFilter.value === 'all' || (duplicateFilter.value === 'review' ? review : !review);
-        card.hidden = !statusMatches || (!!value && !(card.dataset.search || '').includes(value));
+      const duplicates=cards.filter(card=>card.dataset.reviewOnly!=='yes');
+      duplicates.forEach(card => {{
+        card.hidden = !!value && !(card.dataset.search || '').includes(value);
       }});
-      const matches = cards.filter(card => !card.hidden);
+      const matches = duplicates.filter(card => !card.hidden);
       document.getElementById('empty').classList.toggle('visible', matches.length === 0);
-      document.getElementById('empty').textContent = cards.length ? 'Нет групп по текущему поиску и фильтру.' : 'Дубли не найдены.';
+      document.getElementById('empty').textContent = duplicates.length ? 'Нет дублей по текущему поиску.' : 'Дубли не найдены.';
       duplicatePager.setItems(matches, reset);
       if (playbackContext === 'duplicates') updatePlaybackQueue();
     }}
@@ -3234,7 +3343,6 @@ def render_html(payload: dict) -> str:
         try {{
           sessionStorage.setItem('duplicateViewAfterMove', JSON.stringify({{
             query: duplicateSearch.value,
-            filter: duplicateFilter.value,
             limit: duplicatePager.limit,
             open: cards.filter(card => card.open).map(card => card.dataset.groupName),
           }}));
@@ -3254,7 +3362,6 @@ def render_html(payload: dict) -> str:
         if (!state) return;
         sessionStorage.removeItem('duplicateViewAfterMove');
         duplicateSearch.value = state.query;
-        duplicateFilter.value = state.filter;
         duplicatePager.limit = state.limit;
         const expanded = new Set(state.open);
         cards.forEach(card => {{ card.open = expanded.has(card.dataset.groupName); }});
@@ -3282,14 +3389,14 @@ def render_html(payload: dict) -> str:
         const result = await response.json();
         if (!response.ok || !result.ok) throw new Error(result.error || 'Команда не выполнена');
         const changedPaths = result.moved_paths || (result.moved ? result.moved.map(item => item.source) : []);
+        if(result.reload)ReportNotifications.showOnNextLoad('Файл перенесён в карантин.');
+        else playlists.notify('Файл перенесён в карантин.');
         refreshAfterFileMove(result, changedPaths);
-        quarantineStatus.textContent = 'Готово. Файлы перенесены в карантин, отчёт обновлён.';
-        if (sourceComparison && sourceComparison.isConnected) setDuplicateStatus(sourceComparison, 'done', 'Файл перенесён в карантин.');
       }} catch (error) {{
-        quarantineStatus.textContent = 'Не удалось выполнить перенос автоматически.';
-        copyStatus.textContent = error.message || String(error);
-        if (sourceComparison) setDuplicateStatus(sourceComparison, 'error', error.message || String(error));
+        playlists.notify(error.message || String(error));
       }} finally {{
+        quarantinePanel.classList.remove('visible');
+        if(sourceComparison)setDuplicateStatus(sourceComparison,'','');
         globalProgress.classList.remove('visible');
         setDuplicateActionsDisabled(false);
       }}
@@ -3299,7 +3406,7 @@ def render_html(payload: dict) -> str:
       const sourceMusicCard = sourceButton.closest('.music-card');
       if (!sourceMusicCard || !filePath || !canMoveFile(sourceButton)) return;
 
-      const confirmed = window.confirm('Переместить выбранный файл в корзину Trash? Файл не будет удалён безвозвратно.');
+      const confirmed = await ReportDialog.confirm('Переместить выбранный файл в корзину Trash? Файл не будет удалён безвозвратно.', {{title:'Отправить в корзину?',confirmText:'В корзину',danger:true}});
       if (!confirmed) return;
 
       quarantinePanel.classList.add('visible');
@@ -3320,14 +3427,14 @@ def render_html(payload: dict) -> str:
         const result = await response.json();
         if (!response.ok || !result.ok) throw new Error(result.error || 'Команда не выполнена');
         const changedPaths = result.moved_paths || [result.source || filePath];
+        if(result.reload)ReportNotifications.showOnNextLoad('Файл перенесён в Trash.');
+        else playlists.notify('Файл перенесён в Trash.');
         refreshAfterFileMove(result, changedPaths);
-        quarantineStatus.textContent = 'Готово. Файл перенесён в корзину Trash, отчёт обновлён.';
-        if (sourceMusicCard.isConnected) setCardStatus(sourceMusicCard, 'done', 'Файл перенесён в корзину.');
       }} catch (error) {{
-        quarantineStatus.textContent = 'Не удалось переместить файл в корзину.';
-        copyStatus.textContent = error.message || String(error);
-        setCardStatus(sourceMusicCard, 'error', error.message || String(error));
+        playlists.notify(error.message || String(error));
       }} finally {{
+        quarantinePanel.classList.remove('visible');
+        setCardStatus(sourceMusicCard,'','');
         globalProgress.classList.remove('visible');
         setDuplicateActionsDisabled(false);
         setMusicActionDisabled(false, sourceMusicCard);
@@ -3335,10 +3442,21 @@ def render_html(payload: dict) -> str:
     }}
 
     async function rescanCurrentLibrary(source = 'library') {{
-      const confirmed = window.confirm('Пересканировать библиотеку и заново собрать отчёт по дублям? Файлы не будут перемещаться.');
+      const identityMethod = reportPreferences.get('identity_method');
+      const methodNames = {{local:'Локальная проверка',acoustid:'Распознавание AcoustID',combined:'AcoustID и проверка Shazam'}};
+      const lookupNote = identityMethod === 'local' ? '' : 'Отпечатки отправятся в AcoustID'+(identityMethod === 'combined' ? ', спорные записи будут проверены по фрагментам через Shazam.' : '.');
+      const question = ['Пересканировать библиотеку и собрать дубли, спорные совпадения и несоответствия?',
+        'Способ проверки: '+methodNames[identityMethod]+'.',
+        'Сохранённые проверки неизменённых файлов будут использованы повторно.', lookupNote,
+        'Файлы и теги не изменятся.'].filter(Boolean).join(String.fromCharCode(10));
+      const confirmed = await ReportDialog.confirm(question, {{title:'Пересканировать библиотеку?',confirmText:'Пересканировать'}});
       if (!confirmed) return;
 
       const fromDuplicates = source === 'duplicates';
+      if (!fromDuplicates && window.location.hash !== '#musicSection') {{
+        history.pushState(null, '', '#musicSection');
+        activatePage('musicSection');
+      }}
       const statusPanel = fromDuplicates ? duplicateScanPanel : scanPanel;
       const statusText = fromDuplicates ? duplicateScanStatus : scanStatus;
       const copyText = fromDuplicates ? duplicateScanCopyStatus : scanCopyStatus;
@@ -3346,7 +3464,7 @@ def render_html(payload: dict) -> str:
       const progress = ReportScanProgress.create(progressPanel);
       const progressId = ReportScanProgress.newId();
       statusPanel.classList.add('visible');
-      statusText.textContent = fromDuplicates ? 'Идёт поиск дублей по всей библиотеке…' : 'Сканирование библиотеки…';
+      statusText.textContent = 'Поиск дублей и несоответствий по всей библиотеке…';
       copyText.textContent = '';
       progressPanel.hidden = false;
       progress.show({{stage: 'starting'}});
@@ -3356,19 +3474,20 @@ def render_html(payload: dict) -> str:
         const response = await fetch('/api/rescan-library', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{confirm: 'RESCAN_LIBRARY', progress_id: progressId}}),
+          body: JSON.stringify({{confirm: 'RESCAN_LIBRARY', progress_id: progressId, identity_method: identityMethod, identity_confirm: identityMethod === 'local' ? '' : 'ALLOW_IDENTITY_LOOKUP'}}),
         }});
         const result = await response.json();
         if (!response.ok || !result.ok) throw new Error(result.error || 'Команда не выполнена');
         stopProgress();
         progress.show({{stage: 'completed', processed: 1, total: 1}});
         statusText.textContent = 'Отчёт обновлён. Открываю результаты…';
+        ReportNotifications.showOnNextLoad('Библиотека пересканирована. Дубли и несоответствия обновлены.');
         setTimeout(() => window.location.reload(), 500);
       }} catch (error) {{
         stopProgress();
         progress.show({{stage: 'failed'}});
-        statusText.textContent = 'Не удалось пересканировать библиотеку.';
-        copyText.textContent = error.message || String(error);
+        playlists.notify(error.message || 'Не удалось пересканировать библиотеку.');
+        statusPanel.classList.remove('visible');
         setDuplicateActionsDisabled(false);
       }}
     }}
@@ -3400,8 +3519,7 @@ def render_html(payload: dict) -> str:
       }} catch (error) {{
         if (signal?.aborted || error.name === 'AbortError') return;
         playButton.classList.remove('playing');
-        status.textContent = 'Не удалось воспроизвести трек. Попробуйте ещё раз.';
-        status.hidden = false;
+        playlists.notify('Не удалось воспроизвести трек. Попробуйте ещё раз.');
       }}
     }}
 
@@ -3442,8 +3560,7 @@ def render_html(payload: dict) -> str:
         return !signal?.aborted;
       }} catch (error) {{
         if (signal?.aborted || error.name === 'AbortError') return false;
-        status.textContent = 'Не удалось перейти к строке песни. Попробуйте ещё раз.';
-        status.hidden = false;
+        playlists.notify('Не удалось перейти к строке песни. Попробуйте ещё раз.');
         return false;
       }}
     }}
@@ -3490,10 +3607,10 @@ def render_html(payload: dict) -> str:
     }});
 
     root.querySelectorAll('.quarantine-one').forEach(button => {{
-      button.addEventListener('click', event => {{
+      button.addEventListener('click', async event => {{
         event.stopPropagation();
         if (!canMoveFile(button)) return;
-        const confirmed = window.confirm('Переместить выбранный файл в карантин? Файл не удаляется.');
+        const confirmed = await ReportDialog.confirm('Переместить выбранный файл в карантин? Файл не удаляется.', {{title:'Отправить в карантин?',confirmText:'В карантин'}});
         if (!confirmed) return;
         runQuarantine(
           '/api/quarantine-one',
@@ -3551,7 +3668,10 @@ def render_html(payload: dict) -> str:
     coverVisible.addEventListener('click', () => runVisibleEnrichment('cover'));
     lyricsVisible.addEventListener('click', () => runVisibleEnrichment('lyrics'));
     if (rescanLibrary) {{
-      rescanLibrary.addEventListener('click', () => rescanCurrentLibrary('library'));
+      rescanLibrary.addEventListener('click', () => {{
+        reportSettings.open = false;
+        rescanCurrentLibrary('library');
+      }});
     }}
     if (findDuplicates) {{
       findDuplicates.addEventListener('click', () => rescanCurrentLibrary('duplicates'));
@@ -3561,6 +3681,10 @@ def render_html(payload: dict) -> str:
     updateOperationStatus();
 
     const settingsToggle = reportSettings.querySelector('summary');
+    document.getElementById('openSettings').addEventListener('click', () => {{
+      if (window.location.hash === '#settings') activatePage('settings');
+      else window.location.hash = 'settings';
+    }});
     const playerBackupDialog = document.getElementById('importPlayerBackupDialog');
     const playerBackupForm = document.getElementById('importPlayerBackupForm');
     const playerBackupFile = document.getElementById('playerBackupFile');
@@ -3586,7 +3710,7 @@ def render_html(payload: dict) -> str:
       playerBackupDialog.showModal();
     }});
     document.getElementById('cancelPlayerBackup').addEventListener('click', () => playerBackupDialog.close());
-    playerBackupDialog.addEventListener('close', () => settingsToggle.focus({{preventScroll: true}}));
+    playerBackupDialog.addEventListener('close', () => document.getElementById('importPlayerBackup').focus({{preventScroll: true}}));
     playerBackupFile.addEventListener('change', () => {{
       playerBackupError.textContent = '';
     }});
@@ -3650,10 +3774,7 @@ def render_html(payload: dict) -> str:
     }});
     musicGenrePrevious.addEventListener('click', () => turnMusicGenrePage(-1));
     musicGenreNext.addEventListener('click', () => turnMusicGenrePage(1));
-    musicGenreFilters.addEventListener('scroll', updateMusicGenreArrows, {{ passive: true }});
-    new ResizeObserver(updateMusicGenreArrows).observe(musicGenreFilters);
     duplicateSearch.addEventListener('input', () => applyDuplicateFilters());
-    duplicateFilter.addEventListener('change', () => applyDuplicateFilters());
     document.addEventListener('error', event => {{
       if (!event.target.matches?.('.music-cover img')) return;
       const cover = event.target.closest('.music-cover');
@@ -3673,6 +3794,9 @@ def render_html(payload: dict) -> str:
     refreshMusicOverview();
     applySort();
     restoreDuplicateViewAfterMove();
+    reportPreferences.subscribe(values=>{{processingModeNote.dataset.mode=values.processing_mode;updateOperationStatus();}});
+    void reportPreferences.load();
+    ReportNotifications.restoreOnLoad();
     void initializePlaybackData();
   </script>
 </body>
@@ -3686,6 +3810,7 @@ def main() -> int:
     parser.add_argument("--review-csv", help="CSV with possible duplicates that require review")
     parser.add_argument("--library", help="Music library folder for full analysis")
     parser.add_argument("--identity-report", default="reports/audio_identity.json", help="Cached AcoustID comparison JSON")
+    parser.add_argument('--identity-review',help='Persistent manual review decisions')
     parser.add_argument("--out", default="reports/library.html", help="Output HTML file")
     parser.add_argument("--progress", action="store_true", help="Emit live scan counters")
     args = parser.parse_args()
@@ -3708,6 +3833,9 @@ def main() -> int:
     progress = ProgressWriter() if args.progress else None
     library_stats = analyze_library(library_path, identity_report_path, progress)
     payload = build_payload(rows, library_stats, review_rows)
+    from identity_findings import apply_findings
+    apply_findings(payload,out_path.parent/'identity_findings.json')
+    apply_review(payload,Path(args.identity_review).expanduser().resolve() if args.identity_review else out_path.parent/'identity_review.json')
     if progress:
         progress({"stage": "render", "processed": 0, "total": None, "current": ""})
     html_doc = render_html(payload)

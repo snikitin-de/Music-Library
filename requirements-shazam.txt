@@ -2,3 +2,4 @@
 # by the current native shazamio-core build on Windows.
 shazamio==0.8.1
 imageio-ffmpeg>=0.6.0
+mutagen>=1.47.0

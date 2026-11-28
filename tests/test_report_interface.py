@@ -55,8 +55,8 @@ class ReportInterfaceTests(unittest.TestCase):
         self.assertIsNotNone(summary)
         self.assertIn('</h1>', header[:summary.start()])
         text = "".join(Elements(summary[1]).texts)
-        self.assertEqual(" ".join(text.split()), "Групп дублей: 1 · Дублей: 2 · Возможных дублей: 1")
-        for element_id, value in [('duplicateGroupsMetric', '1'), ('duplicateMetric', '2'), ('reviewGroupsMetric', '1')]:
+        self.assertEqual(" ".join(text.split()), "Дублей: 1")
+        for element_id, value in [('duplicateGroupsMetric', '1'), ('duplicateMetric', '1'), ('reviewGroupsMetric', '1')]:
             self.assertIn(f'<strong id="{element_id}">{value}</strong>', document)
 
     def render(self, tracks=None, rows=None):
@@ -89,7 +89,7 @@ class ReportInterfaceTests(unittest.TestCase):
 
     def test_navigation_keeps_report_sections_and_playlist_page_separate(self):
         parsed = Elements(self.render(tracks=[{"path": "D:/Музыка/a.flac", "name": "Трек", "tags": []}]))
-        self.assertEqual(set(parsed.pages), {"overview", "musicSection", "duplicates", "playlist"})
+        self.assertEqual(set(parsed.pages), {"overview", "musicSection", "duplicates", "playlist", "settings", "mismatches", "quarantine", "trash"})
         ids = {page: {a["id"] for _, a in elements if "id" in a} for page, elements in parsed.pages.items()}
         self.assertIn("insights", ids["overview"])
         self.assertNotIn("musicList", ids["overview"])
@@ -105,7 +105,8 @@ class ReportInterfaceTests(unittest.TestCase):
         )
         self.assertTrue({"checkExactDuplicates", "exactDuplicatesMetric", "quarantineCommand"}.isdisjoint(ids["duplicates"]))
         targets = [a["href"] for tag, a in parsed.elements if tag == "a" and a.get("href", "").startswith("#")]
-        self.assertEqual(set(targets), {"#overview", "#musicSection", "#duplicates"})
+        self.assertEqual(set(targets), {"#overview", "#musicSection", "#duplicates", "#mismatches", "#quarantine", "#trash"})
+        self.assertTrue({'identityStart','identitySearch','identityMethod','identityList'}.issubset(ids['mismatches']))
 
     def test_track_search_appears_between_each_page_heading_and_track_table(self):
         pages = Elements(self.render()).pages
@@ -128,11 +129,22 @@ class ReportInterfaceTests(unittest.TestCase):
         self.assertEqual(controls["reportHome"][1]["href"], "#overview")
         self.assertEqual(controls["musicSearch"][1]["type"], "search")
         self.assertEqual(controls["reportSettings"][0], "details")
-        source_tag, source_control = controls["librarySource"]
+        self.assertIn("openSettings", controls)
+        self.assertEqual(controls["rescanLibrary"][0], "button")
+        self.assertLess(toolbar.index('id="rescanLibrary"'), toolbar.index('id="openSettings"'))
+        music_ids = {a.get("id") for _, a in Elements(document).pages["musicSection"]}
+        self.assertNotIn("rescanLibrary", music_ids)
+        setting_ids = {"librarySource", "processingModeNote", "exportPlayerBackup", "importPlayerBackup"}
+        self.assertTrue(setting_ids.isdisjoint(controls))
+        settings = {a["id"]: (tag, a) for tag, a in Elements(document).pages["settings"] if "id" in a}
+        self.assertTrue(setting_ids.issubset(settings))
+        source_tag, source_control = settings["librarySource"]
         self.assertEqual(source_tag, "button")
         self.assertEqual(source_control["aria-haspopup"], "dialog")
         self.assertEqual(source_control["aria-controls"], "sourceDialog")
-        self.assertEqual(controls["processingModeNote"][1]["aria-pressed"], "false")
+        self.assertEqual(settings["processingModeNote"][1]["aria-pressed"], "false")
+        self.assertEqual(settings["processingModeNote"][1]["data-mode"], "dry-run")
+        self.assertTrue(any(tag == "h1" for tag, _ in Elements(document).pages["settings"]))
 
     def test_window_close_buttons_share_the_same_style_and_icon(self):
         document = self.render()
@@ -152,7 +164,7 @@ class ReportInterfaceTests(unittest.TestCase):
         document = self.render()
         for page, search, menu_id, actions, status in [
             ("musicSection", "musicPageSearch", "musicActions",
-             {"tagVisible", "shazamTagVisible", "layoutVisible", "coverVisible", "lyricsVisible", "rescanLibrary"},
+             {"tagVisible", "shazamTagVisible", "layoutVisible", "coverVisible", "lyricsVisible"},
              {"operationStatus", "scanPanel"}),
             ("duplicates", "duplicateSearch", "duplicateActions", {"findDuplicates"}, {"duplicateScanPanel"}),
         ]:
@@ -218,6 +230,9 @@ class ReportInterfaceTests(unittest.TestCase):
         menu = document.split('id="playlistTrackMenu"', 1)[1].split('id="trackPlaylistPicker"', 1)[0]
         actions = [a["id"] for tag, a in Elements(menu).elements if tag == "button"]
         self.assertEqual(actions[:3], ["addTrackToPlaylist", "addTrackToQueue", "playTrackNext"])
+        trash = next(a for tag, a in Elements(menu).elements if a.get("id") == "trashTrack")
+        self.assertIn("menu-danger", trash.get("class", "").split())
+        self.assertIn('>Отправить в корзину</button>', menu)
 
     def test_track_tables_have_batch_controls_and_only_playable_rows_can_be_selected(self):
         track = {"path": "D:/Music/a.flac", "title": "Трек"}
@@ -244,7 +259,7 @@ class ReportInterfaceTests(unittest.TestCase):
     def test_navigation_and_page_headers_share_titles(self):
         document = self.render()
         navigation = document.split('<nav class="side-nav"', 1)[1].split('</nav>', 1)[0]
-        expected_titles = ["Моя медиатека", "Музыка", "Дубликаты"]
+        expected_titles = ["Моя медиатека", "Музыка", "Дубликаты", "Несоответствия", "Карантин", "Корзина"]
         self.assertEqual(re.findall(r"<span>(.*?)</span>", navigation), expected_titles)
         headings = re.findall(
             r'<div class="hero-layout">\s*'
@@ -398,7 +413,7 @@ class ReportInterfaceTests(unittest.TestCase):
     def test_review_only_comparisons_keep_their_uncertain_status(self):
         document=self.render(rows=[ReportRow('review | raw', 'D:/Музыка/a.flac','D:/Музыка/b.flac','needs_review: same artist/title, tag key is not identical','format=flac','format=flac')])
         subtitles=re.findall(r'<div class="group-subtitle">(.*?)</div>',document,re.S)
-        self.assertEqual(subtitles,['Возможный дубль · сравнений: 1'])
+        self.assertEqual(subtitles,['Спорное совпадение · сравнений: 1'])
         labels=re.findall(r'<span class="track-label">(.*?)</span>',document,re.S)
         self.assertEqual(labels,['Лучший кандидат','Для сравнения'])
 
@@ -424,7 +439,7 @@ class ReportInterfaceTests(unittest.TestCase):
         self.assertEqual(Elements(visible_markup).texts.count("D:/Музыка/Library"), 1)
         self.assertIn('id="librarySource"', visible_markup)
         self.assertNotIn("Текущая папка", visible_markup)
-        self.assertNotIn("Локальная", visible_markup)
+        self.assertNotIn("Локальная библиотека", visible_markup)
         payload = re.search(r'<script id="payload" type="application/json">(.*?)</script>', document, re.S)
         self.assertEqual(json.loads(html.unescape(payload[1]))["library"]["path"], "D:/Музыка/Library")
 

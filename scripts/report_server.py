@@ -26,12 +26,19 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlencode
 
 import yaml
 from library_source import SourceFiles, change_source, list_folders, saved_source, scan_library, validate_folder
 from scan_progress import ProgressStore, run_streaming
 from report_user_state import MAX_REQUEST_BYTES, ReportUserState, StateConflict
+from audio_identity import public_result, signature as identity_signature
+from identity_service import run_audit as audit_identity_files, correction_copy
+from identity_review import IdentityReviewStore, apply_review, artist_candidates, path_key as review_path_key
+from report_rename import rename_file
+from identity_findings import IdentityFindingsStore, apply_findings
+from identity_apply import apply_recognized
+from report_preferences import ReportPreferences
 
 from mutagen import File as MutagenFile
 
@@ -60,7 +67,7 @@ from generate_html_report import (
     make_display_tag,
     music_file_size_tag,
     read_review_rows,
-    render_html,
+    render_html as render_report_html,
     track_genres,
     year_from,
 )
@@ -91,12 +98,14 @@ AUDIO_EXTENSIONS = {
     ".wma",
 }
 MANAGED_LIBRARY_FOLDER = "Library"
-MANAGED_STORAGE_FOLDERS = {"duplicates", "trash"}
+# Keep the legacy folder excluded until existing libraries are migrated.
+MANAGED_STORAGE_FOLDERS = {"quarantine", "duplicates", "trash", "corrected"}
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 _REPORT_CACHE: dict[str, object] = {}
 _AUDIO_PATH_CACHE: dict[tuple[tuple[tuple[int, int], tuple[int, int]], str], str | None] = {}
+_STORAGE_METADATA_CACHE: dict[str, dict] = {}
 _ENRICHMENT_CANDIDATES: dict[str, dict[str, object]] = {}
 ENRICHMENT_CANDIDATE_TTL = 15 * 60
 LIBRARY_ENV_VARS = ("MUSIC_LIBRARY_PATH", "MUSIC_LIBRARY_ROOT", "LIBRARY_PATH")
@@ -106,6 +115,8 @@ SOURCE_BACKUPS = ROOT / "reports" / "source_backups"
 _SOURCE_OVERRIDE = ""
 _MUTATION_LOCK = threading.RLock()
 _SOURCE_PROGRESS = ProgressStore()
+_IDENTITY_PROGRESS = ProgressStore()
+_IDENTITY_CANCEL = {}
 
 
 def norm_path(value: str) -> str:
@@ -254,8 +265,12 @@ def report_metadata() -> dict[str, object]:
     return metadata
 
 
-def read_payload() -> dict:
-    text = REPORT_HTML.read_text(encoding="utf-8")
+def render_html(payload: dict) -> str:
+    return render_report_html(apply_findings(payload,REPORT_HTML.parent/'identity_findings.json'))
+
+
+def read_payload(report: Path | None = None) -> dict:
+    text = (report if report is not None else REPORT_HTML).read_text(encoding="utf-8")
     match = re.search(
         r'<script id="payload" type="application/json">(.*?)</script>',
         text,
@@ -263,7 +278,7 @@ def read_payload() -> dict:
     )
     if not match:
         raise RuntimeError("Embedded report payload was not found")
-    return json.loads(html.unescape(match.group(1)))
+    return apply_findings(json.loads(html.unescape(match.group(1))),REPORT_HTML.parent/'identity_findings.json')
 
 
 def report_library_path() -> str:
@@ -315,11 +330,54 @@ def change_library_source(body: dict) -> dict:
 
 
 def quarantine_path(library: str) -> str:
-    return join_storage_path(storage_root_path(library), "Duplicates")
+    return join_storage_path(storage_root_path(library), "Quarantine")
 
 
 def trash_path(library: str) -> str:
     return join_storage_path(storage_root_path(library), "Trash")
+
+
+def storage_manager():
+    from storage_files import ManagedStorage
+    library = Path(library_path()).resolve()
+    roots = {'quarantine': Path(quarantine_path(str(library))), 'trash': Path(trash_path(str(library)))}
+    for root in roots.values():
+        resolved = root.resolve()
+        if resolved == library or resolved in library.parents:
+            raise RuntimeError('Папка хранения не может совпадать с библиотекой или содержать её.')
+    return ManagedStorage(roots, log=append_file_action)
+
+
+def list_storage_files(storage: str) -> dict:
+    return storage_manager().list(storage)
+
+
+def storage_file_metadata(storage: str, relative: str) -> dict:
+    plan, source, _, info = storage_manager()._plan({'storage': storage, 'file': relative, 'action': 'delete'})
+    key = plan['plan_token']
+    if key not in _STORAGE_METADATA_CACHE:
+        track = track_payload_from_file(source) if source.suffix.lower() in AUDIO_EXTENSIONS else {'name': source.name, 'tags': [], 'duration': 0}
+        if source.suffix.lower() in {'.wav', '.aif', '.aiff'}:
+            try:
+                audio = MutagenFile(source)
+            except Exception:
+                audio = None
+            for tag_key, kind, label in [('TIT2','title','название'), ('TPE1','artist','исполнитель'), ('TALB','album','альбом')]:
+                if audio is not None and audio.tags and tag_key in audio.tags and not any(tag.get('kind') == kind for tag in track['tags']):
+                    track['tags'].append(make_display_tag(label, str(audio.tags[tag_key]), kind))
+        track['cover_data_uri'] = ''
+        track['cover_url'] = '/api/cover?' + urlencode({'storage': storage, 'file': relative, 'v': info.st_mtime_ns}) if track.get('has_cover') else ''
+        if len(_STORAGE_METADATA_CACHE) >= 64:
+            _STORAGE_METADATA_CACHE.pop(next(iter(_STORAGE_METADATA_CACHE)), None)
+        _STORAGE_METADATA_CACHE[key] = track
+    return {'ok': True, 'track': _STORAGE_METADATA_CACHE[key]}
+
+
+def storage_operation(body: dict) -> dict:
+    result = storage_manager().operation(body)
+    if result.get('status') in {'moved', 'deleted'}:
+        _AUDIO_PATH_CACHE.clear()
+    return result
 
 
 def managed_music_base(source: Path, library: Path) -> Path:
@@ -555,6 +613,7 @@ def update_report_without_scan(remaining_rows: list[dict[str, str]], moved_paths
         for row in remaining_rows
     ]
     new_payload = build_payload(report_rows, library, read_review_rows(REVIEW_CSV))
+    IdentityFindingsStore(REPORT_HTML.parent/'identity_findings.json').sync(new_payload,REPORT_HTML.parent/'identity_review.json')
     REPORT_HTML.write_text(render_html(new_payload), encoding="utf-8")
     _REPORT_CACHE.clear()
     _AUDIO_PATH_CACHE.clear()
@@ -752,11 +811,31 @@ def run_command(args: list[str], progress=None) -> subprocess.CompletedProcess[s
 def rescan_current_library(body: dict) -> dict:
     if body.get("confirm") != "RESCAN_LIBRARY":
         raise RuntimeError("Пересканирование требует подтверждения.")
+    library = library_path()
+    method = body.get('identity_method', ReportPreferences(REPORT_HTML.parent).read(library).get('identity_method', 'local'))
+    if method not in {'local', 'acoustid', 'combined'}:
+        raise RuntimeError('Неизвестный способ проверки несоответствий.')
+    if method != 'local' and body.get('identity_confirm') != 'ALLOW_IDENTITY_LOOKUP':
+        raise RuntimeError('Подтвердите распознавание несоответствий через AcoustID и Shazam.')
     progress = _SOURCE_PROGRESS.start(body["progress_id"]) if body.get("progress_id") else None
     files = SourceFiles(REPORT_HTML, REPORT_CSV, REVIEW_CSV, SOURCE_SETTINGS, SOURCE_ACTIONS_CSV, SOURCE_BACKUPS)
+    identity = {'method': method, 'processed': 0, 'total': 0}
+
+    def collect_identity(staged_report):
+        payload = read_payload(staged_report)
+        tracks = payload.get('library', {}).get('tracks', [])
+        if progress:
+            progress({'stage': 'identity', 'processed': 0, 'total': len(tracks), 'current': ''})
+        if tracks:
+            audit = audit_identity_files({'scope': 'library', 'method': method, 'confirm': body.get('identity_confirm', '')},
+                payload, Path(library), AUDIO_IDENTITY_JSON, shazam=recognize_identity_segments,
+                progress=progress or (lambda event: None))
+            identity.update(processed=audit['processed'], total=audit['total'])
+        identity_results(payload)
+        staged_report.write_text(render_html(payload), encoding='utf-8')
+
     try:
-        library = library_path()
-        result = scan_library(Path(library), files, run_command, library, progress)
+        result = scan_library(Path(library), files, run_command, library, progress, prepare_report=collect_identity)
     except Exception as error:
         if progress:
             progress({"stage": "failed", "status": "failed", "error": str(error)})
@@ -766,7 +845,7 @@ def rescan_current_library(body: dict) -> dict:
     _ENRICHMENT_CANDIDATES.clear()
     if progress:
         progress({"stage": "completed", "status": "completed", "processed": 1, "total": 1, "current": ""})
-    return result
+    return {**result, 'identity': identity}
 
 
 def refresh_html_report(library: str) -> dict[str, object]:
@@ -833,6 +912,7 @@ def track_payload_from_file(path: Path) -> dict:
 
     track = {
         "name": path.name,
+        "file_signature": identity_signature(path),
         "path": str(path),
         "folder": str(path.parent),
         "tags": track_tags,
@@ -1294,6 +1374,95 @@ def run_manual_layout(files: list[str], mode: str) -> dict[str, object]:
 IDENTITY_TAG_FIELDS = {"artist": "recognized_artist", "albumartist": "recognized_artist", "title": "recognized_title", "album": "recognized_album", "date": "recognized_year", "genre": "recognized_genre"}
 
 
+def identity_results(payload=None) -> list[dict]:
+    payload = payload if payload is not None else read_payload()
+    IdentityFindingsStore(REPORT_HTML.parent/'identity_findings.json').sync(payload,REPORT_HTML.parent/'identity_review.json')
+    return [public_result(track) for track in payload.get('library',{}).get('tracks',[])]
+
+
+def rename_identity_file(body: dict) -> dict:
+    payload=read_payload()
+    directory=REPORT_HTML.parent
+    result=rename_file(body,payload,REPORT_HTML,Path(payload['library']['path']),
+        [AUDIO_IDENTITY_JSON,directory/'identity_review.json',directory/'identity_findings.json',directory/'player-library.json',directory/'player-session.json'],
+        [REPORT_CSV,REVIEW_CSV,AUDIO_IDENTITY_JSON.with_suffix('.csv')],render_html,cover_api_url,append_file_action)
+    if result['status']=='renamed':
+        _REPORT_CACHE.clear();_AUDIO_PATH_CACHE.clear()
+    return result
+
+
+def apply_recognized_identity(body: dict) -> dict:
+    return apply_recognized(body,sys.modules[__name__])
+
+
+def update_identity_review(body: dict) -> dict:
+    payload=read_payload()
+    rows=identity_results(payload)
+    by_path={review_path_key(row['path']):row for row in rows}
+    action=body.get('action')
+    if action not in {'hide','restore','restore_all','artist'}:
+        raise RuntimeError('Неизвестное действие с несоответствием.')
+    if action=='artist':
+        anchor=by_path.get(review_path_key(body.get('anchor','')))
+        if anchor is None:raise RuntimeError('Выберите запись из текущей библиотеки.')
+        candidates=artist_candidates(rows,anchor)
+        files=[row['path'] for row in candidates]
+        if body.get('preview'):
+            return {'ok':True,'files':files,'artist':anchor.get('tagged_artist') or anchor.get('artist',''),'count':len(files)}
+        if body.get('confirm')!='HIDE_IDENTITY_ARTIST':
+            raise RuntimeError('Подтвердите скрытие совпавших записей исполнителя.')
+        requested=body.get('files')
+        if not isinstance(requested,list) or any(not isinstance(path,str) for path in requested) or {review_path_key(path) for path in requested}!={review_path_key(path) for path in files}:
+            raise RuntimeError('Результаты изменились. Повторите выбор записей исполнителя.')
+        if not files:return {'ok':True,'changed':[],'rows':rows}
+    elif action=='restore_all':
+        if body.get('confirm')!='RESTORE_IDENTITY_EXCLUSIONS':
+            raise RuntimeError('Подтвердите возврат скрытых записей.')
+        files=body.get('files')
+        if not isinstance(files,list) or not files or any(not isinstance(path,str) or not by_path.get(review_path_key(path),{}).get('identity_dismissed') for path in files):
+            raise RuntimeError('Выберите скрытые записи текущей библиотеки.')
+    else:
+        files=body.get('files')
+        if not isinstance(files,list) or len(files)!=1:
+            raise RuntimeError('Для одной записи требуется ровно один файл.')
+    store=IdentityReviewStore(REPORT_HTML.parent/'identity_review.json')
+    changed=store.change(payload.get('library',{}).get('path',''),rows,files,action not in {'restore','restore_all'},'artist' if action=='artist' else 'all' if action=='restore_all' else 'single')
+    return {'ok':True,'changed':changed,'rows':identity_results(payload)}
+
+
+def recognize_identity_segments(source: Path) -> list[dict]:
+    result = subprocess.run(
+        [str(shazam_runtime_python()), str(ROOT/'scripts'/'shazam_recognize.py'), '--file', str(source), '--segments'],
+        cwd=ROOT, env={**os.environ,'PYTHONIOENCODING':'utf-8'}, text=True, encoding='utf-8',
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
+    )
+    return shazam_response(result).get('segments', [])
+
+
+def run_identity_audit(body: dict) -> dict:
+    scan_id = body.get('progress_id')
+    progress = _IDENTITY_PROGRESS.start(scan_id)
+    cancelled = threading.Event()
+    _IDENTITY_CANCEL[scan_id] = cancelled
+    payload = read_payload()
+    try:
+        result = audit_identity_files(body, payload, Path(library_path()), AUDIO_IDENTITY_JSON,
+                                      shazam=recognize_identity_segments, progress=progress, cancelled=cancelled.is_set)
+        payload['library']['identity_mismatches'] = sum(row['status'] == 'mismatch' for row in identity_results(payload))
+        temporary = REPORT_HTML.with_name('.identity-' + uuid.uuid4().hex + '.html')
+        temporary.write_text(render_html(payload),encoding='utf-8')
+        temporary.replace(REPORT_HTML)
+        _REPORT_CACHE.clear()
+        progress({'stage':'completed','status':'cancelled' if result['cancelled'] else 'completed',
+                  'processed':result['processed'],'total':result['total'],'current':''})
+        return {**result,'rows':identity_results(payload)}
+    except Exception as error:
+        progress({'stage':'failed','status':'failed','error':str(error)})
+        raise
+    finally:
+        _IDENTITY_CANCEL.pop(scan_id,None)
+
+
 def identity_track_for_file(file_path: str) -> dict:
     wanted = norm_path(file_path)
     for track in read_payload().get("library", {}).get("tracks", []):
@@ -1418,14 +1587,29 @@ def shazam_runtime_python() -> Path:
             continue
         seen.add(candidate_text.casefold())
         checked.append(candidate_text)
-        if candidate.is_file() and python_has_module(candidate, "shazamio"):
+        if candidate.is_file() and python_has_module(candidate, "shazamio, imageio_ffmpeg, mutagen"):
             return candidate
 
     raise RuntimeError(
-        "Не найден Python с установленным shazamio. "
+        "Не найден Python со всеми зависимостями Shazam (shazamio, imageio-ffmpeg, mutagen). "
         "В контейнере пересоберите image, чтобы установился requirements-shazam.txt, "
         "или укажите путь в reports/shazam-python.txt. Проверено: " + "; ".join(checked)
     )
+
+
+def shazam_response(result) -> dict:
+    if result.stderr.strip():
+        print('Shazam helper: '+result.stderr.strip(),flush=True)
+    lines=[line.strip() for line in result.stdout.splitlines() if line.strip().startswith('{')]
+    try:
+        data=json.loads(lines[-1]) if lines else {}
+    except (ValueError,TypeError):
+        data={}
+    if result.returncode or not data:
+        raise RuntimeError(data.get('error') or 'Не удалось выполнить распознавание Shazam. Проверьте зависимости и повторите попытку.')
+    if not data.get('ok') and not data.get('segments'):
+        raise RuntimeError(data.get('error') or 'Shazam не распознал запись.')
+    return data
 
 
 def recognize_with_shazam(source: Path) -> dict[str, object]:
@@ -1440,12 +1624,7 @@ def recognize_with_shazam(source: Path) -> dict[str, object]:
         stderr=subprocess.PIPE,
         timeout=120,
     )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Shazam не выполнил распознавание.")
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip().startswith("{")]
-    if not lines:
-        raise RuntimeError("Shazam вернул пустой ответ.")
-    data = json.loads(lines[-1])
+    data = shazam_response(result)
     if not data.get("ok") or not data.get("artist") or not data.get("title"):
         raise RuntimeError(str(data.get("error") or "Shazam не распознал исполнителя и название."))
     return data
@@ -1951,14 +2130,19 @@ def search_audio_in_libraries(requested: str) -> Path | None:
 
 
 def quarantine_candidate_for_audio_path(requested: str) -> Path | None:
-    raw = (requested or "").strip().strip('"').replace("/", "\\")
+    raw = (requested or "").strip().strip('"')
     requested_path = Path(raw)
 
     for root in library_roots_from_report():
         relative = managed_relative_path(requested_path, root)
-        candidate = Path(quarantine_path(str(root))) / relative
-        if path_exists(candidate):
-            return candidate
+        quarantine_roots = (
+            Path(quarantine_path(str(root))),
+            Path(join_storage_path(storage_root_path(str(root)), "Duplicates")),
+        )
+        for quarantine_root in quarantine_roots:
+            candidate = quarantine_root / relative
+            if path_exists(candidate):
+                return candidate
 
     return None
 
@@ -2007,7 +2191,22 @@ def send_audio_file(handler: SimpleHTTPRequestHandler, head_only: bool = False) 
         handler.send_error(400, "Missing file")
         return
 
-    source = resolve_audio_path(requested)
+    storage_source = False
+    source = None
+    for storage, root in [('quarantine', Path(quarantine_path(library_path()))), ('trash', Path(trash_path(library_path())))]:
+        try:
+            relative = Path(requested).relative_to(root)
+        except ValueError:
+            continue
+        try:
+            _, source, _, _ = storage_manager()._plan({'storage': storage, 'file': relative.as_posix(), 'action': 'delete'})
+            storage_source = True
+        except (RuntimeError, OSError):
+            handler.send_error(404, 'Storage audio file not found or unavailable')
+            return
+        break
+    if source is None:
+        source = resolve_audio_path(requested)
 
     if source is None:
         checked = " | ".join(str(path) for path in candidates_for_audio_path(requested)[:40])
@@ -2015,11 +2214,12 @@ def send_audio_file(handler: SimpleHTTPRequestHandler, head_only: bool = False) 
         return
 
     # Allow exact files from report, or resolved files that are inside the report library.
-    metadata = report_metadata()
-    allowed_exact = norm_path(requested) in metadata["path_set"]  # type: ignore[operator]
-    if not allowed_exact and not source_inside_library(source):
-        handler.send_error(403, "File is not listed in the current report or library")
-        return
+    if not storage_source:
+        metadata = report_metadata()
+        allowed_exact = norm_path(requested) in metadata["path_set"]  # type: ignore[operator]
+        if not allowed_exact and not source_inside_library(source):
+            handler.send_error(403, "File is not listed in the current report or library")
+            return
 
     if source.suffix.lower() not in AUDIO_EXTENSIONS:
         handler.send_error(415, "Unsupported audio file type")
@@ -2093,16 +2293,22 @@ def send_cover_file(handler: SimpleHTTPRequestHandler, head_only: bool = False) 
         handler.send_error(400, "Missing file")
         return
 
-    source = resolve_audio_path(requested)
-    if source is None:
-        handler.send_error(404, "Audio file not found")
-        return
-
-    metadata = report_metadata()
-    allowed_exact = norm_path(requested) in metadata["path_set"]  # type: ignore[operator]
-    if not allowed_exact and not source_inside_library(source):
-        handler.send_error(403, "File is not listed in the current report or library")
-        return
+    if 'storage' in params:
+        try:
+            _, source, _, _ = storage_manager()._plan({'storage': params['storage'][0], 'file': requested, 'action': 'delete'})
+        except (RuntimeError, OSError):
+            handler.send_error(403, 'File is outside managed storage or unavailable')
+            return
+    else:
+        source = resolve_audio_path(requested)
+        if source is None:
+            handler.send_error(404, "Audio file not found")
+            return
+        metadata = report_metadata()
+        allowed_exact = norm_path(requested) in metadata["path_set"]  # type: ignore[operator]
+        if not allowed_exact and not source_inside_library(source):
+            handler.send_error(403, "File is not listed in the current report or library")
+            return
 
     if source.suffix.lower() not in AUDIO_EXTENSIONS:
         handler.send_error(415, "Unsupported audio file type")
@@ -2175,6 +2381,32 @@ class ReportHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == '/api/storage-metadata':
+            try:
+                query = parse_qs(parsed.query)
+                self.send_json(200, storage_file_metadata(query.get('storage', [''])[0], query.get('file', [''])[0]))
+            except (RuntimeError, OSError) as error:
+                self.send_json(400, {'ok': False, 'error': str(error)})
+            return
+        if parsed.path == '/api/storage-files':
+            try:
+                self.send_json(200, list_storage_files(parse_qs(parsed.query).get('storage', [''])[0]))
+            except (RuntimeError, OSError) as error:
+                self.send_json(400, {'ok': False, 'error': str(error)})
+            return
+        if parsed.path == '/api/preferences':
+            try:
+                self.send_json(200, {'ok': True, 'preferences': ReportPreferences(REPORT_HTML.parent).read(report_library_path())})
+            except (OSError, ValueError):
+                self.send_json(500, {'ok': False, 'error': 'Не удалось прочитать настройки.'})
+            return
+        if parsed.path == '/api/identity-audit/progress':
+            state = _IDENTITY_PROGRESS.snapshot(parse_qs(parsed.query).get('id',[''])[0])
+            self.send_json(200 if state else 404, state or {'ok':False,'error':'Проверка ещё не началась.'})
+            return
+        if parsed.path == '/api/identity-audit':
+            self.send_json(200, {'ok':True,'rows':identity_results()})
+            return
         if parsed.path == "/api/player-state":
             try:
                 self.send_json(200, {"ok": True, **ReportUserState(REPORT_HTML.parent).read()})
@@ -2229,6 +2461,37 @@ class ReportHandler(SimpleHTTPRequestHandler):
         super().do_HEAD()
 
     def do_POST(self) -> None:
+        if self.path == '/api/preferences':
+            origin = self.headers.get('Origin')
+            if origin and (urlparse(origin).scheme not in {'http', 'https'} or urlparse(origin).netloc != self.headers.get('Host')):
+                self.send_json(403, {'ok': False, 'error': 'Настройки доступны только из отчёта.'})
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 4096:
+                    raise RuntimeError('Слишком большой запрос настроек.')
+                saved = ReportPreferences(REPORT_HTML.parent).update(report_library_path(), self.read_json())
+                self.send_json(200, {'ok': True, 'preferences': saved})
+            except (RuntimeError, ValueError, UnicodeError, OSError) as error:
+                self.send_json(400, {'ok': False, 'error': str(error)})
+            return
+        if self.path == '/api/identity-review':
+            # Review decisions have their own lock and never write audio or the report.
+            self.handle_post()
+            return
+        if self.path == '/api/identity-audit/cancel':
+            origin = self.headers.get('Origin')
+            if origin and urlparse(origin).netloc != self.headers.get('Host'):
+                self.send_json(403, {'ok':False,'error':'Действие доступно только из отчёта.'})
+                return
+            try:
+                event = _IDENTITY_CANCEL.get(self.read_json().get('progress_id'))
+                if event:
+                    event.set()
+                self.send_json(200, {'ok':True,'cancelled':bool(event)})
+            except (ValueError,TypeError):
+                self.send_json(400, {'ok':False,'error':'Некорректный запрос.'})
+            return
         if self.path == "/api/player-state":
             self.update_player_state()
             return
@@ -2270,6 +2533,46 @@ class ReportHandler(SimpleHTTPRequestHandler):
 
     def handle_post(self) -> None:
         try:
+            if self.path == '/api/storage-operation':
+                origin = self.headers.get('Origin')
+                if origin and (urlparse(origin).scheme not in {'http', 'https'} or urlparse(origin).netloc != self.headers.get('Host')):
+                    self.send_json(403, {'ok': False, 'error': 'Действие доступно только из отчёта.'})
+                    return
+                if self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                    self.send_json(415, {'ok': False, 'error': 'Ожидается запрос JSON.'})
+                    return
+                try:
+                    length = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < length <= MAX_REQUEST_BYTES:
+                        self.send_json(413, {'ok': False, 'error': 'Слишком большой JSON или отсутствует тело запроса.'})
+                        return
+                    body = self.read_json()
+                except (ValueError, UnicodeError):
+                    self.send_json(400, {'ok': False, 'error': 'Не удалось прочитать JSON.'})
+                    return
+                self.send_json(200, storage_operation(body))
+                return
+            if self.path == '/api/identity-review':
+                origin=self.headers.get('Origin')
+                if origin and (urlparse(origin).scheme not in {'http','https'} or urlparse(origin).netloc!=self.headers.get('Host')):
+                    self.send_json(403,{'ok':False,'error':'Действие доступно только из отчёта.'})
+                    return
+                self.send_json(200,update_identity_review(self.read_json()))
+                return
+            if self.path in {'/api/identity-audit','/api/identity-copy','/api/identity-rename','/api/identity-apply'}:
+                origin = self.headers.get('Origin')
+                if origin and (urlparse(origin).scheme not in {'http','https'} or urlparse(origin).netloc != self.headers.get('Host')):
+                    self.send_json(403, {'ok':False,'error':'Действие доступно только из отчёта.'})
+                    return
+                body = self.read_json()
+                if self.path == '/api/identity-apply':
+                    result=apply_recognized_identity(body)
+                elif self.path == '/api/identity-rename':
+                    result=rename_identity_file(body)
+                else:
+                    result = run_identity_audit(body) if self.path == '/api/identity-audit' else correction_copy(body, read_payload(), Path(library_path()), AUDIO_IDENTITY_JSON)
+                self.send_json(200,result)
+                return
             if self.path == "/api/library-source":
                 origin = self.headers.get("Origin")
                 if origin and urlparse(origin).netloc != self.headers.get("Host"):
@@ -2314,6 +2617,10 @@ class ReportHandler(SimpleHTTPRequestHandler):
                 return
 
             if self.path == "/api/rescan-library":
+                origin = self.headers.get('Origin')
+                if origin and (urlparse(origin).scheme not in {'http', 'https'} or urlparse(origin).netloc != self.headers.get('Host')):
+                    self.send_json(403, {'ok': False, 'error': 'Пересканирование доступно только из отчёта.'})
+                    return
                 self.send_json(200, rescan_current_library(self.read_json()))
                 return
 

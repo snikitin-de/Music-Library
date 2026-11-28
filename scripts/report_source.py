@@ -2,8 +2,8 @@
 
 def source_dialog_html(close_icon: str) -> str:
     return f"""
-  <dialog class="source-dialog" id="sourceDialog" aria-labelledby="sourceTitle">
-    <div class="source-dialog-head">
+  <dialog class="app-dialog source-dialog" id="sourceDialog" aria-labelledby="sourceTitle">
+    <div class="app-dialog-head source-dialog-head">
       <h2 id="sourceTitle">Источник музыки</h2>
       <button class="window-close" id="sourceClose" type="button" aria-label="Закрыть выбор источника" title="Закрыть">{close_icon}</button>
     </div>
@@ -47,8 +47,9 @@ globalThis.ReportScanProgress = {
     const progressFile = panel.querySelector('[data-scan-file]');
 
     function showProgress(state) {
-      const stages = {starting:'Подготовка сканирования', discover:'Поиск аудиофайлов', tags:'Чтение тегов', hashes:'Проверка точных копий', analysis:'Анализ музыки и обложек', render:'Сборка отчёта', publish:'Сохранение отчётов', completed:'Сканирование завершено', failed:'Сканирование не завершено'};
-      progressStage.textContent = stages[state.stage] || 'Сканирование';
+      const stages = {starting:'Подготовка сканирования', discover:'Поиск аудиофайлов', tags:'Чтение тегов', hashes:'Проверка точных копий', analysis:'Анализ музыки и обложек', identity:'Проверка соответствия', render:'Сборка отчёта', publish:'Сохранение отчётов', completed:'Сканирование завершено', failed:'Сканирование не завершено'};
+      const storageStages = {storage_plan:'Подготовка файлов',storage_delete:'Удаление файлов',storage_trash:'Перемещение в корзину'};
+      progressStage.textContent = stages[state.stage] || storageStages[state.stage] || 'Сканирование';
       const count = Number(state.processed) || 0;
       const total = state.total;
       if (state.status === 'failed' || state.stage === 'failed') {
@@ -96,7 +97,6 @@ globalThis.ReportScanProgress = {
 
 (() => {
   const source = document.getElementById('librarySource');
-  const settings = source.closest('details');
   const dialog = document.getElementById('sourceDialog');
   const path = document.getElementById('sourcePath');
   const folders = document.getElementById('sourceFolders');
@@ -177,8 +177,6 @@ globalThis.ReportScanProgress = {
 
   source.addEventListener('click', async () => {
     const attempt = ++opening;
-    settings.open = false;
-    settings.querySelector('summary').focus({preventScroll: true});
     dialog.showModal();
     progressPanel.hidden = true;
     folders.replaceChildren();
@@ -217,6 +215,7 @@ globalThis.ReportScanProgress = {
       });
       progress.show({stage:'completed',processed:1,total:1});
       status.textContent = 'Источник изменён. Открываю обновлённый отчёт...';
+      ReportNotifications.showOnNextLoad('Источник музыки изменён. Отчёт обновлён.');
       location.reload();
     } catch (error) {
       progress.show({stage:'failed',processed:0,total:null});

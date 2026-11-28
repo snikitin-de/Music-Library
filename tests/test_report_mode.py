@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 class ReportModeTests(unittest.TestCase):
-    def test_sidebar_toggle_cycles_modes_and_keeps_confirmation_visible(self):
+    def test_settings_toggle_cycles_modes_and_keeps_confirmation_visible(self):
         source=(Path(__file__).resolve().parents[1]/'scripts/generate_html_report.py').read_text(encoding='utf-8')
         start=source.index('    function selectedMode()')
         end=source.index('    function visibleMusicPaths()',start)
@@ -14,12 +14,14 @@ const assert=require('node:assert/strict');
 const classes=new Set();
 const processingModeNote={dataset:{mode:'dry-run'},attributes:{},setAttribute(name,value){this.attributes[name]=value;},classList:{add(name){classes.add(name);},remove(name){classes.delete(name);}}};
 const processingModeTitle={textContent:''}, processingModeDetail={textContent:''}, operationStatus={textContent:''};
+const saved=[];const reportPreferences={set:(key,value)=>saved.push([key,value])};
 """+functions+r"""
 updateOperationStatus();
 assert.equal(selectedMode(),'dry-run');
 assert.equal(processingModeNote.attributes['aria-pressed'],'false');
 toggleProcessingMode();
 assert.equal(selectedMode(),'real');
+assert.deepEqual(saved[0],['processing_mode','real']);
 assert.equal(processingModeNote.attributes['aria-pressed'],'true');
 assert.equal(processingModeTitle.textContent,'Применить изменения');
 assert.match(processingModeDetail.textContent,/подтверждения/);

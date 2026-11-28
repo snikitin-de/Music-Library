@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from scan_progress import ProgressStore, progress_files, run_streaming
-from find_duplicates import scan_library_with_stats, group_content_duplicates
+from find_duplicates import scan_library, scan_library_with_stats, group_content_duplicates
 from generate_html_report import analyze_library
 from report_server import track_payload_from_file
 
@@ -44,6 +44,26 @@ class ScanProgressTests(unittest.TestCase):
             self.assertEqual(report['total_files'], 2)
             self.assertEqual([track.get('duration') for track in report['tracks']], [2, 2])
             self.assertEqual(track_payload_from_file(root / 'a.wav').get('duration'), 2)
+
+    def test_scans_exclude_quarantine_trash_and_legacy_duplicates(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for folder in ['Artist', 'Quarantine', 'Duplicates', 'Trash']:
+                directory = root / folder
+                directory.mkdir()
+                with wave.open(str(directory / 'song.wav'), 'wb') as audio:
+                    audio.setnchannels(1)
+                    audio.setsampwidth(2)
+                    audio.setframerate(8000)
+                    audio.writeframes(b'\0\0' * 8000)
+            expected = [root / 'Artist' / 'song.wav']
+            self.assertEqual([track.path for track in scan_library(root)], expected)
+            tracks, stats = scan_library_with_stats(root)
+            self.assertEqual([track.path for track in tracks], expected)
+            self.assertEqual(stats.audio_files, 1)
+            report = analyze_library(root)
+            self.assertEqual([track['path'] for track in report['tracks']], list(map(str, expected)))
+            self.assertEqual(report['total_files'], 1)
 
     def test_subprocess_delivers_progress_before_it_exits(self):
         with tempfile.TemporaryDirectory() as temp:
