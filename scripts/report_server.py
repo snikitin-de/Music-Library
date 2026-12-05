@@ -24,6 +24,7 @@ import time
 import uuid
 from collections import Counter, defaultdict
 from datetime import datetime
+from functools import lru_cache
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import parse_qs, urlparse, urlencode
@@ -35,7 +36,8 @@ from report_user_state import MAX_REQUEST_BYTES, ReportUserState, StateConflict
 from audio_identity import public_result, signature as identity_signature
 from identity_service import run_audit as audit_identity_files, correction_copy
 from identity_review import IdentityReviewStore, apply_review, artist_candidates, path_key as review_path_key
-from report_rename import rename_file
+from report_rename import atomic_write, rename_file
+import track_tag_editor
 from identity_findings import IdentityFindingsStore, apply_findings
 from identity_apply import apply_recognized
 from report_preferences import ReportPreferences
@@ -52,8 +54,8 @@ from media_enrichment import (
 )
 
 from generate_html_report import (
-    DISPLAY_TAGS,
     ReportRow,
+    artist_album_summary,
     build_payload,
     collect_genres_from_tracks,
     collect_years_from_tracks,
@@ -67,9 +69,10 @@ from generate_html_report import (
     make_display_tag,
     music_file_size_tag,
     read_review_rows,
+    read_display_media,
     render_html as render_report_html,
     track_genres,
-    year_from,
+    track_metadata_tags,
 )
 
 
@@ -269,8 +272,8 @@ def render_html(payload: dict) -> str:
     return render_report_html(apply_findings(payload,REPORT_HTML.parent/'identity_findings.json'))
 
 
-def read_payload(report: Path | None = None) -> dict:
-    text = (report if report is not None else REPORT_HTML).read_text(encoding="utf-8")
+def read_embedded_payload(report: Path) -> dict:
+    text = report.read_text(encoding="utf-8")
     match = re.search(
         r'<script id="payload" type="application/json">(.*?)</script>',
         text,
@@ -278,15 +281,32 @@ def read_payload(report: Path | None = None) -> dict:
     )
     if not match:
         raise RuntimeError("Embedded report payload was not found")
-    return apply_findings(json.loads(html.unescape(match.group(1))),REPORT_HTML.parent/'identity_findings.json')
+    return json.loads(html.unescape(match.group(1)))
+
+
+def read_payload(report: Path | None = None) -> dict:
+    return apply_findings(read_embedded_payload(report or REPORT_HTML), REPORT_HTML.parent / "identity_findings.json")
+
+
+@lru_cache(maxsize=1)
+def report_track_index(report: Path, mtime_ns: int, size: int) -> tuple[str, dict[Path, bool]]:
+    library = read_embedded_payload(report).get("library", {})
+    tracks = {Path(track["path"]): bool(track.get("has_cover"))
+              for track in library.get("tracks", []) if track.get("path")}
+    return library.get("path", ""), tracks
+
+
+def current_report_track_index() -> tuple[str, dict[Path, bool]]:
+    stamp = REPORT_HTML.stat()
+    return report_track_index(REPORT_HTML, stamp.st_mtime_ns, stamp.st_size)
 
 
 def report_library_path() -> str:
     try:
-        payload = read_payload()
+        root, _ = current_report_track_index()
     except Exception:
         return ""
-    return str(payload.get("library", {}).get("path", "") or "")
+    return str(root or "")
 
 
 def library_path() -> str:
@@ -875,7 +895,7 @@ def refresh_html_report(library: str) -> dict[str, object]:
 def track_payload_from_file(path: Path) -> dict:
     has_cover, cover_data_uri = embedded_cover(path)
     has_lyrics = has_embedded_lyrics(path)
-    cover_url = cover_api_url(str(path)) if has_cover else ""
+    cover_url = cover_api_url(str(path)) + f"&v={path.stat().st_mtime_ns}" if has_cover else ""
     track_tags = [
         make_display_tag("формат", path.suffix.lower().lstrip(".").upper(), "format"),
         make_display_tag("обложка", "есть" if has_cover else "нет", "cover"),
@@ -891,7 +911,6 @@ def track_payload_from_file(path: Path) -> dict:
     if audio is None:
         track_tags.append(make_display_tag("статус", "не распознан", "status"))
     else:
-        tags = audio.tags or {}
         info = getattr(audio, "info", None)
         bitrate = int(getattr(info, "bitrate", 0) or 0)
         sample_rate = int(getattr(info, "sample_rate", 0) or 0)
@@ -903,12 +922,7 @@ def track_payload_from_file(path: Path) -> dict:
         if sample_rate > 0:
             track_tags.append(make_display_tag("частота дискретизации", f"{sample_rate / 1000:g} kHz", "sample_rate"))
 
-        for tag_key, aliases, label, kind in DISPLAY_TAGS:
-            value_text = first_tag(tags, aliases)
-            if tag_key == "year":
-                value_text = year_from(value_text)
-            if value_text:
-                track_tags.append(make_display_tag(label, value_text, kind))
+        track_tags.extend(track_metadata_tags(audio.tags or {}, read_display_media(path)))
 
     track = {
         "name": path.name,
@@ -945,6 +959,7 @@ def refresh_report_tracks(files: list[str]) -> dict[str, object]:
         replaced += 1
 
     library["tracks"] = tracks
+    library.update(artist_album_summary(tracks))
     library["files_with_cover"] = sum(bool(track.get("has_cover")) for track in tracks)
     library["files_with_lyrics"] = sum(
         any(tag.get("kind") == "lyrics" and str(tag.get("value", "")).lower() == "есть" for tag in track.get("tags", []))
@@ -965,10 +980,81 @@ def refresh_report_tracks(files: list[str]) -> dict[str, object]:
         )
         for row in read_duplicate_rows()
     ]
-    REPORT_HTML.write_text(render_html(build_payload(report_rows, library, read_review_rows(REVIEW_CSV))), encoding="utf-8")
+    atomic_write(REPORT_HTML, render_html(build_payload(report_rows, library, read_review_rows(REVIEW_CSV))).encode("utf-8"))
     _REPORT_CACHE.clear()
     _AUDIO_PATH_CACHE.clear()
     return {"updated_tracks": replaced, "tracks": refreshed_tracks}
+
+
+def track_editor_path(file: object) -> tuple[Path, bool]:
+    if not isinstance(file, str) or not file or "\0" in file:
+        raise RuntimeError("Выберите один трек.")
+    root, tracks = current_report_track_index()
+    source = Path(file)
+    if (not root or not source.is_absolute() or source.suffix.lower() not in AUDIO_EXTENSIONS
+            or source not in tracks):
+        raise RuntimeError("Трек отсутствует в текущем отчёте.")
+    library = Path(root).resolve()
+    if (source.resolve(strict=True) != source or not source.is_file()
+            or is_managed_storage_path(source, library)
+            or not any(source.is_relative_to(folder.resolve()) for folder in content_roots_for_library(library))):
+        raise RuntimeError("Файл не найден внутри текущей библиотеки.")
+    return source, tracks[source]
+
+
+def read_track_editor(file: str) -> dict:
+    source, report_has_cover = track_editor_path(file)
+    version = track_tag_editor.revision(source)
+    media = track_tag_editor.open_media(source)
+    has_cover = report_has_cover or bool(media.images)
+    return {
+        "ok": True, "name": source.name, "revision": version,
+        "fields": list(track_tag_editor.describe_fields(media).values()),
+        "cover_url": cover_api_url(str(source)) + f"&v={source.stat().st_mtime_ns}" if has_cover else "",
+        "can_embed_cover": bool(track_tag_editor.writable_styles(media, "images")),
+    }
+
+
+def edit_track_tags(body: dict) -> dict:
+    if not isinstance(body, dict) or body.get("mode", "dry-run") not in ("dry-run", "real"):
+        raise RuntimeError("Некорректный запрос редактирования.")
+    real = body.get("mode") == "real"
+    if real and body.get("confirm") != "EDIT_TRACK_TAGS":
+        raise RuntimeError("Подтвердите запись изменений.")
+    source, _ = track_editor_path(body.get("file"))
+    version = track_tag_editor.revision(source)
+    if body.get("revision") != version:
+        raise RuntimeError("Файл изменился. Откройте редактор заново.")
+    media = track_tag_editor.open_media(source)
+    fields, changes, image, sidecar, lyrics = track_tag_editor.prepare_edit(source, media, body, AUDIO_EXTENSIONS)
+    items = [fields[name]["label"] for name in changes]
+    if image is not None:
+        items.append("Встроенная обложка")
+    if sidecar:
+        status = "замена" if sidecar.exists() else "создание"
+        items.append(f"Текст песни — {sidecar.name} ({status})")
+    if not items:
+        raise RuntimeError("Нет изменений для сохранения.")
+    if not real:
+        return {"ok": True, "items": items}
+    backup_root = REPORT_HTML.parent / "tag_backups"
+    backup_root.mkdir(parents=True, exist_ok=True)
+    backup, refresh = track_tag_editor.apply_edit(
+        source, changes, image, sidecar, lyrics, backup_root, version,
+        lambda: refresh_report_tracks([str(source)]),
+    )
+    message = "Изменения сохранены."
+    try:
+        append_tag_action(str(source), str(backup), {name: fields[name]["value"] for name in changes},
+                          {name: body["tags"][name] for name in changes}, "track_editor_saved")
+        if image is not None:
+            append_file_action("track_editor_cover", str(source), str(backup / source.name), "embedded")
+        if sidecar:
+            append_file_action("track_editor_lyrics", str(source), str(sidecar), "saved")
+    except OSError:
+        message += " Не удалось записать журнал. Резервная копия сохранена."
+    print(f"Редактор тегов: {source} → {backup}", flush=True)
+    return {"ok": True, "message": message, "backup": str(backup), "refresh": refresh}
 
 
 def quarantine_duplicates(only_file: str | None = None) -> dict:
@@ -2381,6 +2467,14 @@ class ReportHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/api/track-tags":
+            try:
+                with _MUTATION_LOCK:
+                    result = read_track_editor(parse_qs(parsed.query).get("file", [""])[0])
+                self.send_json(200, result)
+            except (RuntimeError, ValueError, OSError) as error:
+                self.send_json(400, {"ok": False, "error": str(error)})
+            return
         if parsed.path == '/api/storage-metadata':
             try:
                 query = parse_qs(parsed.query)
@@ -2499,8 +2593,9 @@ class ReportHandler(SimpleHTTPRequestHandler):
             self.handle_post()
 
     def send_head(self):
-        file_name = Path(self.translate_path(self.path)).name.casefold()
-        if file_name in {"player-library.json", "player-session.json"}:
+        path = Path(self.translate_path(self.path))
+        if (path.name.casefold() in {"player-library.json", "player-session.json"}
+                or any(part.casefold() == "tag_backups" for part in path.parts)):
             self.send_error(404)
             return None
         return super().send_head()
@@ -2533,6 +2628,26 @@ class ReportHandler(SimpleHTTPRequestHandler):
 
     def handle_post(self) -> None:
         try:
+            if self.path == "/api/track-tags":
+                origin = self.headers.get("Origin")
+                if origin and (urlparse(origin).scheme not in {"http", "https"} or urlparse(origin).netloc != self.headers.get("Host")):
+                    self.send_json(403, {"ok": False, "error": "Редактор доступен только из отчёта."})
+                    return
+                if self.headers.get_content_type() != "application/json":
+                    self.send_json(415, {"ok": False, "error": "Ожидается запрос JSON."})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= track_tag_editor.REQUEST_LIMIT:
+                        self.send_json(413, {"ok": False, "error": "Размер запроса превышает допустимый."})
+                        return
+                    body = self.read_json()
+                except (ValueError, UnicodeError):
+                    self.send_json(400, {"ok": False, "error": "Некорректный запрос."})
+                    return
+                self.send_json(200, edit_track_tags(body))
+                return
+
             if self.path == '/api/storage-operation':
                 origin = self.headers.get('Origin')
                 if origin and (urlparse(origin).scheme not in {'http', 'https'} or urlparse(origin).netloc != self.headers.get('Host')):

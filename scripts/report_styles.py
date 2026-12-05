@@ -412,7 +412,8 @@ th[aria-sort="descending"] > .music-sort::after { transform: rotate(180deg); }
 .music-track-artist-mobile, .music-track-album-mobile { display: none; color: var(--muted); font-size: 12px; font-weight: 400; }
 .music-play, .music-details-toggle, .music-track-menu-button { display: inline-grid; place-items: center; padding: 0; border: 0; background: transparent; color: var(--muted); }
 .music-play { position: relative; flex: 0 0 40px; border-radius: 5px; }
-.music-play .music-cover { width: 40px; height: 40px; border-radius: inherit; }
+.music-play .music-cover { position: relative; width: 40px; height: 40px; border-radius: inherit; }
+.music-play .music-cover img { position: absolute; inset: 0; }
 .music-play .empty-cover-icon { width: 18px; height: 18px; }
 .music-play-icons { position: absolute; inset: 0; display: grid; place-items: center; border-radius: inherit; background: #0009; color: #fff; opacity: 0; transition: opacity .15s; }
 .music-play-icons svg { width: 17px; height: 17px; }

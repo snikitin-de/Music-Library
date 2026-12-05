@@ -28,6 +28,9 @@ from report_preferences import PREFERENCES_JS
 from report_assets import ICON_LICENSE_NOTICE, FONT_LICENSE_NOTICE
 from report_controls import REPORT_CONTROLS_JS, REPORT_PANEL_LAYOUT_JS, page_actions_html, scan_progress_panel
 from report_dialogs import REPORT_DIALOGS_JS, action_dialog_html, dialog_header_html
+from report_tag_editor import TAG_EDITOR_CSS, TAG_EDITOR_JS, tag_editor_html
+from mediafile import MediaFile, UnreadableFileError
+from track_tag_editor import describe_fields
 from report_source import SOURCE_DIALOG_JS, source_dialog_html
 from report_pagination import REPORT_PAGINATION_JS
 from report_lyrics import REPORT_LYRICS_JS
@@ -136,6 +139,49 @@ DISPLAY_TAGS = [
 ]
 
 
+def read_display_media(path: Path):
+    try:
+        return MediaFile(path)
+    except (UnreadableFileError, OSError):
+        return None
+
+
+def display_metadata(tags, media):
+    if media is None:
+        return tags
+    # The easy interface may expose only raw keys (for example ID3 in WAV).
+    metadata = {name: tags.get(name) or getattr(media, name)
+                for name in ("album", "albumartist", "artist", "composer", "title", "year")}
+    metadata["date"] = tags.get("date")
+    metadata["genre"] = tags.get("genre") or media.genres
+    return metadata
+
+
+def track_metadata_tags(tags, media):
+    tags = display_metadata(tags, media)
+    result = []
+    for key, aliases, label, kind in DISPLAY_TAGS:
+        value = first_tag(tags, aliases)
+        if key == "year":
+            value = year_from(value)
+        if value:
+            result.append(make_display_tag(label, value, kind))
+    if media is not None:
+        # The album, artist, genre and title are already used by the table and filters.
+        represented = {"title", "artist", "album", "albumartist", "genre"}
+        for name, field in describe_fields(media).items():
+            value = field["value"]
+            if name in represented or not value.strip():
+                continue
+            if field["kind"] == "lines":
+                value = " · ".join(value.splitlines())
+            if field["kind"] == "bool":
+                value = "да" if value == "true" else "нет"
+            kind = "embedded_lyrics" if name == "lyrics" else name
+            result.append(make_display_tag(field["label"], value, kind))
+    return result
+
+
 HEATMAP_ERAS = [
     ("80-е", 1980, 1989),
     ("90-е", 1990, 1999),
@@ -216,6 +262,10 @@ def embedded_cover_bytes(path: Path) -> tuple[bool, bytes, str]:
     tags = audio.tags
     if tags is None:
         return sidecar_cover_bytes(path)
+    if hasattr(tags, "getall"):
+        for picture in tags.getall("APIC"):
+            if picture.type == 3 and picture.data:
+                return True, picture.data, picture.mime
 
     has_cover = False
     for key, value in tags.items():
@@ -332,11 +382,13 @@ def embedded_lyrics(path: Path) -> str:
     return "\n\n".join(text for text in lyrics if text).strip()
 
 
-def sidecar_lyrics_path(path: Path) -> Path | None:
+def sidecar_lyrics_path(path: Path, *, exact_only: bool = False) -> Path | None:
     for extension in LYRICS_FILE_EXTENSIONS:
         candidate = path.with_suffix(extension)
         if candidate.is_file():
             return candidate
+    if exact_only:
+        return None
 
     normalized_stem = normalize(path.stem)
     try:
@@ -357,22 +409,29 @@ def lyrics_for_track(path: Path) -> str:
     return lyrics
 
 
+def read_lyrics_sidecar(path: Path | None) -> str:
+    if path is not None:
+        for encoding in ("utf-8-sig", "cp1251"):
+            try:
+                return path.read_text(encoding=encoding).strip()
+            except UnicodeDecodeError:
+                continue
+            except OSError:
+                break
+    return ""
+
+
 def lyrics_for_track_with_source(path: Path) -> tuple[str, str]:
+    sidecar = sidecar_lyrics_path(path, exact_only=True)
+    text = read_lyrics_sidecar(sidecar)
+    if text:
+        return text, sidecar.name
     embedded = embedded_lyrics(path)
     if embedded:
         return embedded, "встроенные теги"
-
-    sidecar = sidecar_lyrics_path(path)
     if sidecar is None:
-        return "", ""
-
-    for encoding in ("utf-8-sig", "utf-8", "cp1251"):
-        try:
-            text = sidecar.read_text(encoding=encoding).strip()
-        except UnicodeDecodeError:
-            continue
-        except OSError:
-            return "", ""
+        sidecar = sidecar_lyrics_path(path)
+        text = read_lyrics_sidecar(sidecar)
         if text:
             return text, sidecar.name
     return "", ""
@@ -676,7 +735,8 @@ def analyze_library(library: Path | None, identity_report: Path | None = None, p
             continue
 
         audio_files += 1
-        tags = audio.tags or {}
+        media = read_display_media(path)
+        tags = display_metadata(audio.tags or {}, media)
         artist = first_tag(tags, ["albumartist", "artist", "composer"])
         track_artist = first_tag(tags, ["artist", "albumartist", "composer"])
         album = first_tag(tags, ["album"])
@@ -707,12 +767,7 @@ def analyze_library(library: Path | None, identity_report: Path | None = None, p
         if sample_rate > 0:
             track_tags.append(make_display_tag("частота дискретизации", f"{sample_rate / 1000:g} kHz", "sample_rate"))
 
-        for tag_key, aliases, label, kind in DISPLAY_TAGS:
-            value_text = first_tag(tags, aliases)
-            if tag_key == "year":
-                value_text = year_from(value_text)
-            if value_text:
-                track_tags.append(make_display_tag(label, value_text, kind))
+        track_tags.extend(track_metadata_tags(audio.tags or {}, media))
 
         tracks.append(
             {
@@ -1196,6 +1251,22 @@ def infer_top_artists_from_tracks(tracks: list[dict]) -> list[tuple[str, int]]:
     return [(display_names[key], count) for key, count in counts.most_common(10)]
 
 
+def artist_album_summary(tracks: list[dict]) -> dict[str, object]:
+    artists = set()
+    albums = set()
+    for track in tracks:
+        artist = tag_values(track, "artist")
+        album_artist = tag_values(track, "albumartist")
+        composer = tag_values(track, "composer") or tag_values(track, "composers")
+        credited = (album_artist or artist or composer or [""])[0]
+        performers = (artist or album_artist or composer or [""])[0]
+        artists.update(filter(None, map(normalize, (credited, performers))))
+        album = tag_values(track, "album")
+        if album:
+            albums.add((normalize(credited), normalize(album[0])))
+    return {"artists": len(artists), "albums": len(albums), "top_artists": infer_top_artists_from_tracks(tracks)}
+
+
 def genre_coverage(tracks: list[dict]) -> tuple[int, int]:
     total = len(tracks)
     with_genre = 0
@@ -1543,8 +1614,6 @@ def render_music_list(tracks: list[dict], duplicate_paths: set[str] | None = Non
                 text = f"{label}: {value}" if label and value else label or value
                 tag_search_values.append(text)
                 tag_values_by_kind[kind].append(text)
-                if kind in {"title", "artist", "album"}:
-                    continue
                 presence = f' data-present="{"yes" if str(value).strip().lower() == "есть" else "no"}"' if kind in {"cover", "lyrics"} else ""
                 tag_parts.append(
                     f'<span class="music-pill music-pill-{html.escape(kind)}"{presence}>{html.escape(text)}</span>'
@@ -1877,7 +1946,7 @@ def render_html(payload: dict) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{page_titles["overview"]}</title>
   <link rel="icon" type="image/svg+xml" href="{FAVICON_DATA_URI}#v={FAVICON_VERSION}">
-  <style>{REPORT_CSS}{GENRES_CSS}{REPORT_NOTIFICATIONS_CSS}{STORAGE_CSS}</style>
+  <style>{REPORT_CSS}{GENRES_CSS}{REPORT_NOTIFICATIONS_CSS}{STORAGE_CSS}{TAG_EDITOR_CSS}</style>
   <noscript><style>.report-view[hidden] {{ display: block !important; }}</style></noscript>
 </head>
 <body>
@@ -2152,6 +2221,7 @@ def render_html(payload: dict) -> str:
   </dialog>
   {source_dialog_html(lucide_icon("x"))}
   {action_dialog_html(lucide_icon("x"))}
+  {tag_editor_html()}
   <script id="fontLicense" type="text/plain">{html.escape(FONT_LICENSE_NOTICE)}</script>
   <script id="chartLicense" type="text/plain">{html.escape(PLOTLY_LICENSE)}</script>
   <script id="plotlyLibrary">{PLOTLY_JS}</script>
@@ -2169,6 +2239,7 @@ def render_html(payload: dict) -> str:
   <script id="reportPlaybackPanel">{PLAYBACK_PANEL_JS}</script>
   <script id="reportDuplicates">{REPORT_DUPLICATES_JS}</script>
   <script id="reportPlaylists">{PLAYLISTS_JS}</script>
+  <script id="reportTagEditor">{TAG_EDITOR_JS}</script>
   <script id="reportIdentity">{IDENTITY_JS}</script>
   <script id="reportStorage">{STORAGE_JS}</script>
   <script>
@@ -2425,6 +2496,20 @@ def render_html(payload: dict) -> str:
     const duplicatePager = new ReportPagedList(document.getElementById('cards'), document.getElementById('duplicatePagination'), document.getElementById('duplicates'), bindCardControls);
     const musicCollator = new Intl.Collator('ru', {{ numeric: true, sensitivity: 'base' }});
     duplicatePager.setItems(cards.filter(card=>card.dataset.reviewOnly!=='yes'));
+    const tagEditor = new ReportTagEditor({{
+      mode: selectedMode,
+      release: path => playback.matches(path) ? releaseAudioStreams(path) : undefined,
+      saved: result => {{
+        for (const track of result.refresh?.tracks || []) {{
+          updateMusicCardFromTrack(trackCardForPath(track.path), track);
+        }}
+        refreshMusicOverview();
+        applySort();
+        if (playlists.activeId) playlists.renderPage();
+        playlists.notify(result.message);
+        identityReview.scheduleRefresh();
+      }},
+    }});
     const playlists = new ReportPlaylists({{
       libraryPath: reportLibraryPath,
       reportTitle: pageTitles.overview,
@@ -2433,6 +2518,7 @@ def render_html(payload: dict) -> str:
       trackCard: trackCardForPath,
       enqueueTracks: (tracks, next) => playback.enqueueTracks(tracks, next),
       storage: userStorage,
+      editTrack: path => tagEditor.open(path, trackForPath(path).cover),
       resolveTrack: path => {{
         const card = trackCardForPath(path);
         if (!card) return null;
@@ -3046,7 +3132,6 @@ def render_html(payload: dict) -> str:
           tagSearchValues.push(text);
           if (!tagValuesByKind[kind]) tagValuesByKind[kind] = [];
           tagValuesByKind[kind].push(text);
-          if (['title', 'artist', 'album'].includes(kind)) return;
 
           const pill = document.createElement('span');
           pill.className = `music-pill music-pill-${{kind}}`;

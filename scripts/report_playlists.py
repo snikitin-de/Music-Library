@@ -92,6 +92,7 @@ PLAYLISTS_CONTROLS_HTML = """
     <button id="addTrackToPlaylist" type="button" aria-expanded="false" aria-controls="trackPlaylistPicker">Добавить в плейлист</button>
     <button id="addTrackToQueue" type="button">Добавить в очередь</button>
     <button id="playTrackNext" type="button">Играть следующим</button>
+    <button id="editTrackTags" type="button" hidden>Редактировать теги</button>
     <button id="removeTrackFromPlaylist" type="button" hidden>Удалить из плейлиста</button>
     <button id="trashTrack" class="menu-danger" type="button" hidden>Отправить в корзину</button>
     <div id="trackPlaylistPicker" hidden>
@@ -226,7 +227,7 @@ class ReportTrackSelection {
 }
 
 class ReportPlaylists {
-  constructor({libraryPath, reportTitle, musicPager, normalizePath, resolveTrack, trackCard, playTracks, enqueueTracks, storage, onTrackRemoved, onPlaylistRemoved, bindTrack, sortTrackTable, formatTrackSummary}) {
+  constructor({libraryPath, reportTitle, musicPager, normalizePath, resolveTrack, trackCard, playTracks, enqueueTracks, storage, onTrackRemoved, onPlaylistRemoved, bindTrack, sortTrackTable, formatTrackSummary, editTrack}) {
     this.storageKey = 'music-report-playlists:' + (normalizePath(libraryPath) || location.pathname);
     this.sortStorageKey = this.storageKey + ':sort';
     this.reportTitle = reportTitle;
@@ -246,7 +247,7 @@ class ReportPlaylists {
       'renamePlaylist', 'deletePlaylist', 'playlistDialogTitle', 'playlistNameSubmit',
       'playlistDeleteDialog', 'playlistDeleteForm', 'playlistDeleteName', 'playlistDeleteError', 'cancelPlaylistDelete',
       'playlistForm', 'playlistName', 'playlistCreateError', 'cancelPlaylist', 'playlistTrackMenu',
-      'addTrackToPlaylist', 'playTrackNext', 'addTrackToQueue', 'removeTrackFromPlaylist', 'trashTrack', 'trackPlaylistPicker', 'trackPlaylistSearch', 'trackPlaylistOptions',
+      'addTrackToPlaylist', 'playTrackNext', 'addTrackToQueue', 'removeTrackFromPlaylist', 'editTrackTags', 'trashTrack', 'trackPlaylistPicker', 'trackPlaylistSearch', 'trackPlaylistOptions',
       'playlistStatus', 'playlistStatusMessage', 'restorePlaylist', 'playlistUnavailableTrack'];
     this.ui = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
     this.items = [];
@@ -365,6 +366,12 @@ class ReportPlaylists {
       });
     }
     ui.removeTrackFromPlaylist.addEventListener('click', () => this.remove());
+    ui.editTrackTags.addEventListener('click', () => {
+      const track = this.menuTracks.length === 1 ? this.menuTracks[0] : null;
+      if (!track) return;
+      this.closeMenu(true);
+      editTrack(track.path);
+    });
     ui.trashTrack.addEventListener('click', () => this.sendToTrash());
     for (const selection of selections) {
       const table = selection.table;
@@ -831,6 +838,7 @@ class ReportPlaylists {
     this.ui.playTrackNext.hidden = tracks.length !== 1;
     this.ui.addTrackToQueue.hidden = !tracks.length;
     this.ui.removeTrackFromPlaylist.hidden = !playlistId;
+    this.ui.editTrackTags.hidden = !row || rows.length !== 1 || tracks.length !== 1;
     this.menuTrashButton = rows.length === 1 ? rows[0].querySelector('.trash-one') : null;
     this.ui.trashTrack.hidden = !this.menuTrashButton;
     this.ui.trashTrack.disabled = Boolean(this.menuTrashButton?.disabled);

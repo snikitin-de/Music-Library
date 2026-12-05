@@ -103,7 +103,7 @@ const makeRow = path => ({dataset:{filePath:path}, querySelector:()=>({disabled:
 const first = makeRow('D:/Music/first.flac');
 const second = makeRow('D:/Music/second.flac');
 const ui = {};
-for (const id of ['trackPlaylistSearch','addTrackToPlaylist','playTrackNext','addTrackToQueue','removeTrackFromPlaylist','trashTrack','playlistTrackMenu','trackPlaylistPicker']) {
+for (const id of ['trackPlaylistSearch','addTrackToPlaylist','playTrackNext','addTrackToQueue','removeTrackFromPlaylist','editTrackTags','trashTrack','playlistTrackMenu','trackPlaylistPicker']) {
   ui[id] = {hidden:true,setAttribute(){},focus(){}};
 }
 ui.playlistTrackMenu.hidden = true;
@@ -114,6 +114,7 @@ const selection = {selected:new Set(), selectedRows:()=>[first,second]};
 const trigger = row => ({closest:()=>row,setAttribute(){},focus(){}});
 playlists.openMenu(trigger(second), selection);
 assert.equal(ui.trashTrack.hidden,false);
+assert.equal(ui.editTrackTags.hidden,false);
 playlists.sendToTrash();
 assert.deepEqual(moved,['D:/Music/second.flac']);
 assert.equal(ui.playlistTrackMenu.hidden,true);
@@ -121,6 +122,7 @@ playlists.sendToTrash();
 assert.deepEqual(moved,['D:/Music/second.flac'],'Closed menus cannot repeat a move');
 playlists.openMenu(trigger(null), selection);
 assert.equal(ui.trashTrack.hidden,true,'The single-file action must not operate on a batch');
+assert.equal(ui.editTrackTags.hidden,true);
 playlists.sendToTrash();
 assert.equal(moved.length,1);
 playlists.openMenu(trigger(first), selection);
