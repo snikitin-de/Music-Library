@@ -7,7 +7,9 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.find_duplicates import (  # noqa: E402
     TrackInfo,
+    duplicate_keep_key,
     group_duplicates,
+    merge_duplicate_groups,
     group_review_candidates,
     normalize_artist_credit,
     normalize_text_key,
@@ -45,6 +47,66 @@ def track(
 
 
 class DuplicateDetectionTests(unittest.TestCase):
+    def test_exact_copies_are_reported_once_with_the_cyrillic_keeper(self) -> None:
+        original = track("latin.flac", artist="Epidemia", albumartist="Epidemia", title="Вернись")
+        copy = track("latin-copy.flac", artist="Epidemia", albumartist="Epidemia", title="Вернись")
+        russian = track("russian.opus", artist="Эпидемия", albumartist="Эпидемия", title="Вернись")
+        russian.fmt = "opus"
+        for tagged in ([original, copy, russian], [original, russian]):
+            with self.subTest(tagged=len(tagged)):
+                groups = merge_duplicate_groups(group_duplicates(tagged), {("sha256", "same"): [original, copy]})
+                self.assertEqual(len(groups), 1)
+                key, items = next(iter(groups.items()))
+                self.assertEqual(len(items), 3)
+                self.assertEqual(set(item.path for item in items), {original.path, copy.path, russian.path})
+                self.assertIs(max(items, key=lambda item: duplicate_keep_key(key, item)), russian)
+
+    def test_transliteration_does_not_extend_an_ambiguous_cross_release_group(self) -> None:
+        items = [
+            track("latin-a.flac", artist="Epidemia", albumartist="Epidemia", title="Vernis", album="A", duration=238),
+            track("russian-a.flac", artist="Эпидемия", albumartist="Эпидемия", title="Вернись", album="A", duration=240),
+            track("russian-b.flac", artist="Эпидемия", albumartist="Эпидемия", title="Вернись", album="B", duration=244),
+            track("latin-b.flac", artist="Epidemia", albumartist="Epidemia", title="Vernis", album="B", duration=246),
+        ]
+        groups = group_duplicates(items)
+        self.assertEqual(list(groups.values()), [items[1:3]])
+
+    def test_transliterated_tags_group_and_prefer_cyrillic_copy(self) -> None:
+        for latin, cyrillic, latin_title, title in (
+            ("Korol i Shut", "Король и Шут", "Ведьма и Осёл", "Ведьма и осёл"),
+            ("Epidemia", "Эпидемия", "Vernis", "Вернись"),
+            ("MakSim", "МакSим", "Ветром стать", "Ветром стать"),
+        ):
+            with self.subTest(artist=latin):
+                first = track("latin.flac", artist=latin, albumartist=latin, title=latin_title)
+                second = track("russian.opus", artist=cyrillic, albumartist=cyrillic, title=title)
+                second.fmt = "opus"
+                groups = group_duplicates([first, second])
+                self.assertEqual(len(groups), 1)
+                key, copies = next(iter(groups.items()))
+                self.assertEqual(set(copy.path for copy in copies), {first.path, second.path})
+                self.assertIs(max(copies, key=lambda copy: duplicate_keep_key(key, copy)), second)
+
+    def test_transliteration_respects_release_track_number_duration_and_version(self) -> None:
+        original = track("latin.flac", artist="Epidemia", albumartist="Epidemia", title="Вернись")
+        for fields in (
+            {"album": "Other Album"},
+            {"track_number": "2"},
+            {"duration": 246},
+            {"duration": 0},
+            {"title": "Вернись (Live)"},
+            {"artist": "Ария", "albumartist": "Ария"},
+        ):
+            with self.subTest(fields=fields):
+                tags = {"artist": "Эпидемия", "albumartist": "Эпидемия", "title": "Вернись"}
+                tags.update(fields)
+                self.assertEqual(group_duplicates([original, track("other.flac", **tags)]), {})
+
+    def test_transliteration_does_not_match_different_names_in_cyrillic(self) -> None:
+        first = track("first.flac", artist="Царь", albumartist="Царь")
+        second = track("second.flac", artist="Тсарь", albumartist="Тсарь")
+        self.assertEqual(group_duplicates([first, second]), {})
+
     def test_same_song_across_releases_is_auto_duplicate_when_duration_matches(self) -> None:
         items = [
             track("first.flac", album="Album", title="Song", track_number="1", duration=240),

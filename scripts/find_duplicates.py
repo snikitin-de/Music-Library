@@ -198,6 +198,72 @@ def normalize_artist_credit(value: str) -> str:
     return " + ".join(sorted(set(parts)))
 
 
+CYRILLIC = re.compile(r"[а-яё]", re.IGNORECASE)
+RUSSIAN_TO_LATIN = str.maketrans(dict(zip(
+    "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+    ("a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "i", "k", "l", "m", "n",
+     "o", "p", "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "shch", "",
+     "y", "", "e", "yu", "ya"),
+    strict=True,
+)))
+
+
+def transliterate_russian(value: str) -> str:
+    value = unicodedata.normalize("NFC", value.casefold()).replace("ия", "ia")
+    return value.translate(RUSSIAN_TO_LATIN).replace("iya", "ia")
+
+
+def transliterated_tag_groups(tracks: list[TrackInfo]) -> Iterable[tuple[tuple[str, ...], list[TrackInfo]]]:
+    candidates: dict[tuple[str, ...], list[TrackInfo]] = {}
+    for track in tracks:
+        if track.metadata_source != "tags" or track.duration <= 0:
+            continue
+        artist = normalize_artist_credit(transliterate_russian(track.artist or track.albumartist))
+        albumartist = normalize_artist_credit(transliterate_russian(track.albumartist or track.artist))
+        album = normalize_text_key(track.album)
+        title = normalize_text_key(transliterate_russian(track.title))
+        if artist and albumartist and title:
+            candidates.setdefault(("transliterated_tags", artist, albumartist, album, title), []).append(track)
+
+    for key, items in candidates.items():
+        if len(items) < 2 or not durations_are_compatible(items, tolerance=2):
+            continue
+        numbers = {number for item in items if (number := normalize_track_number(item.track))}
+        if len(numbers) > 1:
+            continue
+
+        # A transliteration can be shared by different native names. Require an
+        # unambiguous spelling in each script for every field being compared.
+        fields = (
+            ([item.artist or item.albumartist for item in items], normalize_artist_credit),
+            ([item.albumartist or item.artist for item in items], normalize_artist_credit),
+            ([item.title for item in items], normalize_text_key),
+        )
+        spellings_by_script = [
+            ({normalize(value) for value in values if CYRILLIC.search(value)},
+             {normalize(value) for value in values if not CYRILLIC.search(value)})
+            for values, normalize in fields
+        ]
+        if any(len(cyrillic) > 1 or len(latin) > 1 for cyrillic, latin in spellings_by_script):
+            continue
+        if any(cyrillic and latin for cyrillic, latin in spellings_by_script):
+            yield key, items
+
+
+def cyrillic_tag_preference(track: TrackInfo) -> tuple[bool, bool, bool]:
+    return (
+        bool(CYRILLIC.search(track.title)),
+        bool(CYRILLIC.search(track.artist or track.albumartist)),
+        bool(CYRILLIC.search(track.albumartist or track.artist)),
+    )
+
+
+def duplicate_keep_key(key: tuple[str, ...], track: TrackInfo) -> tuple[int, ...]:
+    if key[0] == "transliterated_tags":
+        return (*cyrillic_tag_preference(track), *track.quality_tuple)
+    return track.quality_tuple
+
+
 def artist_title_key(track: TrackInfo) -> tuple[str, ...]:
     artist = normalize_artist_credit(track.artist or track.albumartist)
     title = normalize_text_key(track.title)
@@ -585,6 +651,19 @@ def group_duplicates(tracks: list[TrackInfo], stats: ScanStats | None = None) ->
             combined_items.update({item.path: item for item in groups.pop(existing_key)})
         groups[("cross_release", artist_key, key[1])] = list(combined_items.values())
 
+    keys_by_path = {item.path: key for key, items in groups.items() for item in items}
+    for key, items in transliterated_tag_groups(tracks):
+        candidate_paths = {item.path for item in items}
+        overlapping_keys = {keys_by_path[path] for path in candidate_paths if path in keys_by_path}
+        # Extending an existing group would bypass the release, track number and
+        # duration checks that were applied to this transliteration candidate.
+        if any(item.path not in candidate_paths for previous_key in overlapping_keys for item in groups[previous_key]):
+            continue
+        for previous_key in overlapping_keys:
+            del groups[previous_key]
+        groups[key] = items
+        keys_by_path.update(dict.fromkeys(candidate_paths, key))
+
     duplicate_groups = {key: items for key, items in groups.items() if len(items) > 1}
     if stats is not None:
         stats.filename_groups = sum(1 for key in duplicate_groups if key and key[0] == "filename")
@@ -656,7 +735,19 @@ def merge_duplicate_groups(
     hash_groups: dict[tuple[str, ...], list[TrackInfo]],
 ) -> dict[tuple[str, ...], list[TrackInfo]]:
     merged = dict(tag_groups)
-    merged.update(hash_groups)
+    keys_by_path = {item.path: key for key, items in merged.items() for item in items}
+    for hash_key, copies in hash_groups.items():
+        overlaps = {keys_by_path[item.path] for item in copies if item.path in keys_by_path}
+        # A file must be recommended for quarantine at most once. Keep the
+        # transliteration key so exact copies do not override its ranking.
+        ordered_keys = sorted(overlaps, key=lambda key: (key[0] != "transliterated_tags", key))
+        keep_key = ordered_keys[0] if ordered_keys else hash_key
+        combined = {}
+        for key in ordered_keys:
+            combined.update((item.path, item) for item in merged.pop(key))
+        combined.update((item.path, item) for item in copies)
+        merged[keep_key] = list(combined.values())
+        keys_by_path.update(dict.fromkeys(combined, keep_key))
     return merged
 
 
@@ -829,7 +920,7 @@ def main() -> int:
     print(f"Needs-review candidate groups: {stats.review_groups}")
 
     for key, items in duplicate_groups.items():
-        sorted_items = sorted(items, key=lambda item: item.quality_tuple, reverse=True)
+        sorted_items = sorted(items, key=lambda item: duplicate_keep_key(key, item), reverse=True)
         kept = sorted_items[0]
         duplicate_group = " | ".join(key)
 
@@ -842,6 +933,8 @@ def main() -> int:
                 continue
 
             reason = "exact same file content" if key and key[0] == "sha256" else "lower quality score"
+            if key[0] == "transliterated_tags" and cyrillic_tag_preference(kept) > cyrillic_tag_preference(duplicate):
+                reason = "preferred Cyrillic tags"
             print(f"MOVE: {duplicate.path} -> {quarantine if quarantine else '[dry-run quarantine]'}")
 
             rows.append(

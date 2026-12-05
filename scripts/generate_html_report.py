@@ -945,6 +945,7 @@ def build_payload(
 def translate_reason(reason: str) -> str:
     mapping = {
         "lower quality score": "ниже оценка качества",
+        "preferred cyrillic tags": "приоритет тегов на кириллице",
         "lower bitrate": "ниже битрейт",
         "lower format priority": "хуже формат",
         "missing cover": "нет встроенной обложки",
