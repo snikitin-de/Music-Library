@@ -11,6 +11,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import report_server as server
 from audio_identity import VERSION, signature
 from generate_html_report import build_payload
+from report_user_state import ReportUserState
 
 
 class FileRenameTests(unittest.TestCase):
@@ -81,3 +82,21 @@ class FileRenameTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(),self.original)
         self.assertFalse((self.library/self.body['name']).exists())
         self.assertEqual(server.REPORT_HTML.read_bytes(),before);self.assertEqual(server.AUDIO_IDENTITY_JSON.read_bytes(),cache)
+
+    def test_rename_preserves_the_recorded_play_when_reimporting_history(self):
+        state = ReportUserState(self.root)
+        state.update({"action": "listen", "entry": {
+            "path": str(self.source), "title": "Song", "artist": "Artist", "playedAt": 100,
+        }})
+        with patch.object(server, "render_html", side_effect=OSError("report unavailable")):
+            with self.assertRaises(OSError):
+                server.rename_identity_file(dict(self.body, mode="real", confirm="RENAME_IDENTITY_FILE"))
+        self.assertEqual(state.listening_summary(0, 200)["tracks"][0]["path"], str(self.source))
+
+        result = server.rename_identity_file(dict(self.body, mode="real", confirm="RENAME_IDENTITY_FILE"))
+        state.update({"action": "import", "backup": {
+            "version": 1, "playlists": [], "history": state.read()["history"],
+        }})
+        summary = state.listening_summary(0, 200)
+        self.assertEqual(summary["plays"], 1)
+        self.assertEqual(summary["tracks"][0]["path"], result["destination"])

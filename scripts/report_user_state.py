@@ -6,8 +6,10 @@ import json
 import math
 import re
 import tempfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from threading import RLock
+
+from report_listening_store import ReportListeningStore, path_key as _path_key
 
 
 MAX_REQUEST_BYTES = 24 * 1024 * 1024
@@ -53,10 +55,6 @@ def _flag(value) -> bool:
     if type(value) is not bool:
         _invalid()
     return value
-
-
-def _path_key(path: str) -> str:
-    return str(PureWindowsPath(path)).lower()
 
 
 def _track(value) -> dict:
@@ -169,6 +167,7 @@ class ReportUserState:
     def __init__(self, directory: Path):
         self.library_file = directory / "player-library.json"
         self.session_file = directory / "player-session.json"
+        self.listening = ReportListeningStore(directory)
 
     def _library(self) -> dict:
         return _read(self.library_file, {"version": 1, "playlistsRevision": 0, "playlists": [], "history": []})
@@ -177,13 +176,29 @@ class ReportUserState:
         with _LOCK:
             return {**self._library(), "session": _read(self.session_file, None)}
 
+    def listening_summary(self, start: int, end: int, current_tracks: dict[str, tuple[str, str]] | None = None) -> dict:
+        with _LOCK:
+            return self.listening.summarize(self._library()["history"], start, end, current_tracks)
+
+    def listening_weeks(self, boundaries: list[int], current_tracks: dict[str, tuple[str, str]] | None = None) -> dict:
+        with _LOCK:
+            return self.listening.summarize_weeks(self._library()["history"], boundaries, current_tracks)
+
     def update(self, body: dict) -> dict:
         action = _object(body).get("action")
         with _LOCK:
             if action in ("session", "position"):
                 self._update_session(action, body)
                 return {}
+            if action == "listening-time":
+                event_id = _text(body.get("id"), 100, required=True)
+                started_at = int(_number(body.get("startedAt"), 8.64e15))
+                ended_at = int(_number(body.get("endedAt"), 8.64e15))
+                self.listening.record_time(event_id, started_at, ended_at)
+                return {}
             library = self._library()
+            previous_history = library["history"]
+            entries = []
             if action == "playlists":
                 if _number(body.get("revision"), 1e12) != library["playlistsRevision"]:
                     raise StateConflict("Плейлисты изменились в другой вкладке.")
@@ -191,7 +206,8 @@ class ReportUserState:
                 library["playlistsRevision"] += 1
                 result = {"playlists": library["playlists"], "playlistsRevision": library["playlistsRevision"]}
             elif action == "listen":
-                library["history"] = _merge_history(library["history"], [_listen(body.get("entry"))])
+                entries = [_listen(body.get("entry"))]
+                library["history"] = _merge_history(previous_history, entries)
                 result = {"history": library["history"]}
             elif action == "import":
                 backup = _object(body.get("backup"))
@@ -201,11 +217,15 @@ class ReportUserState:
                 entries = [_listen(entry) for entry in _list(backup.get("history"))]
                 _merge_playlists(library["playlists"], playlists)
                 library["playlistsRevision"] += 1
-                library["history"] = _merge_history(library["history"], entries)
+                library["history"] = _merge_history(previous_history, entries)
                 result = library
             else:
                 _invalid()
-            _write(self.library_file, library)
+            if entries:
+                with self.listening.record_listens(previous_history, entries):
+                    _write(self.library_file, library)
+            else:
+                _write(self.library_file, library)
             return result
 
     def _update_session(self, action: str, body: dict) -> None:

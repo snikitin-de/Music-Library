@@ -111,12 +111,14 @@ def rename_file(body, payload, report, library, json_paths, csv_paths, render, c
                 if item.get('identity'):item['identity']['identity_retained']=True
                 if item.get('cover_url'):item['cover_url']=cover_url(str(destination))
         moved=False
+        listening = report_user_state.ReportUserState(report.parent).listening
         try:
-            move_without_overwrite(source,destination);moved=True
-            for path,content in writes.items():atomic_write(path,content)
-            atomic_write(report,render(updated_payload).encode('utf-8'))
-            log('rename',str(source),str(destination),'renamed')
-            print(f'File rename: renamed: {source} -> {destination}',flush=True)
+            with listening.rename_path(str(source), str(destination)):
+                move_without_overwrite(source,destination);moved=True
+                for path,content in writes.items():atomic_write(path,content)
+                atomic_write(report,render(updated_payload).encode('utf-8'))
+                log('rename',str(source),str(destination),'renamed')
+                print(f'File rename: renamed: {source} -> {destination}',flush=True)
         except Exception:
             if moved:
                 move_without_overwrite(destination,source)

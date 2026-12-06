@@ -80,12 +80,13 @@ class ReportListeningHistory {
 }
 
 class ReportPlaybackPanel {
-  constructor(player, {libraryKey, storage, resolveTrack, playHistoryTrack, sourceName}) {
+  constructor(player, {libraryKey, storage, resolveTrack, playHistoryTrack, sourceName, onHistoryChange = () => {}}) {
     this.player = player;
     this.storage = storage;
     this.resolveTrack = resolveTrack;
     this.playHistoryTrack = playHistoryTrack;
     this.sourceName = sourceName;
+    this.onHistoryChange = onHistoryChange;
     this.history = new ReportListeningHistory('music-report-history:' + libraryKey);
     this.historyWrites = Promise.resolve();
     this.dateFormat = new Intl.DateTimeFormat('ru-RU', {dateStyle: 'medium', timeStyle: 'short'});
@@ -176,6 +177,7 @@ class ReportPlaybackPanel {
   applyHistory(entries) {
     this.history.entries = entries;
     this.history.persistent = true;
+    this.onHistoryChange();
     if (this.activeTab === this.ui.playbackHistoryTab) this.refresh();
   }
 

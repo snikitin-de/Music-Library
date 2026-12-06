@@ -27,12 +27,14 @@ from datetime import datetime
 from functools import lru_cache
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from sqlite3 import Error as SQLiteError
 from urllib.parse import parse_qs, urlparse, urlencode
 
 import yaml
 from library_source import SourceFiles, change_source, list_folders, saved_source, scan_library, validate_folder
 from scan_progress import ProgressStore, run_streaming
 from report_user_state import MAX_REQUEST_BYTES, ReportUserState, StateConflict
+from report_listening_store import LISTENING_DB, path_key as listening_path_key
 from audio_identity import public_result, signature as identity_signature
 from identity_service import run_audit as audit_identity_files, correction_copy
 from identity_review import IdentityReviewStore, apply_review, artist_candidates, path_key as review_path_key
@@ -71,6 +73,7 @@ from generate_html_report import (
     read_review_rows,
     read_display_media,
     render_html as render_report_html,
+    tag_values,
     track_genres,
     track_metadata_tags,
 )
@@ -299,6 +302,30 @@ def report_track_index(report: Path, mtime_ns: int, size: int) -> tuple[str, dic
 def current_report_track_index() -> tuple[str, dict[Path, bool]]:
     stamp = REPORT_HTML.stat()
     return report_track_index(REPORT_HTML, stamp.st_mtime_ns, stamp.st_size)
+
+
+@lru_cache(maxsize=1)
+def report_listening_tags(report: Path, mtime_ns: int, size: int) -> dict[str, tuple[str, str]]:
+    tracks = read_embedded_payload(report).get("library", {}).get("tracks", [])
+    return {
+        listening_path_key(track["path"]): (
+            " · ".join(tag_values(track, "title")),
+            " · ".join(tag_values(track, "artist") or tag_values(track, "albumartist")),
+        )
+        for track in tracks if track.get("path")
+    }
+
+
+def current_report_listening_tags() -> dict[str, tuple[str, str]]:
+    try:
+        stamp = REPORT_HTML.stat()
+        return report_listening_tags(REPORT_HTML, stamp.st_mtime_ns, stamp.st_size)
+    except (OSError, RuntimeError, ValueError):
+        return {}
+
+
+def report_listening_summary(start: int, end: int) -> dict:
+    return ReportUserState(REPORT_HTML.parent).listening_summary(start, end, current_report_listening_tags())
 
 
 def report_library_path() -> str:
@@ -2507,6 +2534,36 @@ class ReportHandler(SimpleHTTPRequestHandler):
             except (OSError, ValueError):
                 self.send_json(500, {"ok": False, "error": "Не удалось прочитать JSON с данными плеера."})
             return
+        if parsed.path == "/api/listening-stats":
+            query = parse_qs(parsed.query)
+            try:
+                start = int(query.get("start", [""])[0])
+                end = int(query.get("end", [""])[0])
+            except ValueError:
+                self.send_json(400, {"ok": False, "error": "Неверный период статистики."})
+                return
+            try:
+                summary = report_listening_summary(start, end)
+                self.send_json(200, {"ok": True, **summary})
+            except RuntimeError as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)})
+            except (OSError, ValueError, SQLiteError):
+                self.send_json(500, {"ok": False, "error": "Не удалось загрузить статистику прослушивания."})
+            return
+        if parsed.path == "/api/listening-weeks":
+            try:
+                boundaries = [int(value) for value in parse_qs(parsed.query).get("boundary", [])]
+            except ValueError:
+                self.send_json(400, {"ok": False, "error": "Неверные даты недельной статистики."})
+                return
+            try:
+                weeks = ReportUserState(REPORT_HTML.parent).listening_weeks(boundaries, current_report_listening_tags())
+                self.send_json(200, {"ok": True, **weeks})
+            except RuntimeError as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)})
+            except (OSError, ValueError, SQLiteError):
+                self.send_json(500, {"ok": False, "error": "Не удалось загрузить недельную статистику."})
+            return
         if parsed.path in {"/api/library-source/progress", "/api/rescan-library/progress"}:
             scan_id = parse_qs(parsed.query).get("id", [""])[0]
             state = _SOURCE_PROGRESS.snapshot(scan_id)
@@ -2595,6 +2652,8 @@ class ReportHandler(SimpleHTTPRequestHandler):
     def send_head(self):
         path = Path(self.translate_path(self.path))
         if (path.name.casefold() in {"player-library.json", "player-session.json"}
+                or path.name.casefold() == LISTENING_DB
+                or path.name.casefold().startswith(LISTENING_DB + "-")
                 or any(part.casefold() == "tag_backups" for part in path.parts)):
             self.send_error(404)
             return None
@@ -2623,8 +2682,8 @@ class ReportHandler(SimpleHTTPRequestHandler):
             self.send_json(409, {"ok": False, "error": str(exc)})
         except RuntimeError as exc:
             self.send_json(400, {"ok": False, "error": str(exc)})
-        except (OSError, ValueError):
-            self.send_json(500, {"ok": False, "error": "Не удалось сохранить JSON с данными плеера."})
+        except (OSError, ValueError, SQLiteError):
+            self.send_json(500, {"ok": False, "error": "Не удалось сохранить данные плеера."})
 
     def handle_post(self) -> None:
         try:

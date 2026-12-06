@@ -89,7 +89,7 @@ class ReportInterfaceTests(unittest.TestCase):
 
     def test_navigation_keeps_report_sections_and_playlist_page_separate(self):
         parsed = Elements(self.render(tracks=[{"path": "D:/Музыка/a.flac", "name": "Трек", "tags": []}]))
-        self.assertEqual(set(parsed.pages), {"overview", "musicSection", "duplicates", "playlist", "settings", "mismatches", "quarantine", "trash"})
+        self.assertEqual(set(parsed.pages), {"overview", "musicSection", "listeningStats", "duplicates", "playlist", "settings", "mismatches", "quarantine", "trash"})
         ids = {page: {a["id"] for _, a in elements if "id" in a} for page, elements in parsed.pages.items()}
         self.assertIn("insights", ids["overview"])
         self.assertNotIn("musicList", ids["overview"])
@@ -105,7 +105,7 @@ class ReportInterfaceTests(unittest.TestCase):
         )
         self.assertTrue({"checkExactDuplicates", "exactDuplicatesMetric", "quarantineCommand"}.isdisjoint(ids["duplicates"]))
         targets = [a["href"] for tag, a in parsed.elements if tag == "a" and a.get("href", "").startswith("#")]
-        self.assertEqual(set(targets), {"#overview", "#musicSection", "#duplicates", "#mismatches", "#quarantine", "#trash"})
+        self.assertEqual(set(targets), {"#overview", "#musicSection", "#listeningStats", "#duplicates", "#mismatches", "#quarantine", "#trash"})
         self.assertTrue({'identityStart','identitySearch','identityMethod','identityList'}.issubset(ids['mismatches']))
 
     def test_track_search_appears_between_each_page_heading_and_track_table(self):
@@ -259,15 +259,28 @@ class ReportInterfaceTests(unittest.TestCase):
     def test_navigation_and_page_headers_share_titles(self):
         document = self.render()
         navigation = document.split('<nav class="side-nav"', 1)[1].split('</nav>', 1)[0]
-        expected_titles = ["Моя медиатека", "Музыка", "Дубликаты", "Несоответствия", "Карантин", "Корзина"]
+        expected_titles = ["Моя медиатека", "Музыка", "Статистика прослушивания",
+                           "Дубликаты", "Несоответствия", "Карантин", "Корзина"]
         self.assertEqual(re.findall(r"<span>(.*?)</span>", navigation), expected_titles)
         headings = re.findall(
             r'<div class="hero-layout">\s*'
             r'<div class="collection-art" aria-hidden="true"><svg\b.*?</svg></div>\s*'
-            r'<div class="hero-copy">\s*<h1>(.*?)</h1>',
+            r'<div class="hero-copy">\s*<h1>(.*?)</h1>|<h1 id="listeningStatsTitle">(.*?)</h1>',
             document, re.S,
         )
-        self.assertEqual(headings, expected_titles)
+        self.assertEqual([hero or listening for hero, listening in headings], expected_titles)
+
+    def test_listening_month_opens_older_months_with_the_right_button(self):
+        elements = Elements(self.render()).pages["listeningStats"]
+        arrows = {"listeningNext", "listeningPrevious"}
+        buttons = [attrs["id"] for tag, attrs in elements if tag == "button" and attrs.get("id") in arrows]
+        self.assertEqual(buttons, ["listeningNext", "listeningPrevious"])
+
+    def test_weekly_listening_summary_follows_monthly_rankings(self):
+        elements = Elements(self.render()).pages["listeningStats"]
+        ids = [attrs["id"] for _, attrs in elements if "id" in attrs]
+        self.assertLess(ids.index("listeningRankings"), ids.index("listeningWeeks"))
+        self.assertLess(ids.index("listeningWeekOverview"), ids.index("listeningWeekHistory"))
 
     def test_sidebar_toggle_controls_the_navigation_panel(self):
         elements = Elements(self.render()).elements

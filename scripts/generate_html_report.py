@@ -37,6 +37,8 @@ from report_lyrics import REPORT_LYRICS_JS
 from report_player import REPORT_PLAYER_JS
 from report_user_storage import REPORT_USER_STORAGE_JS
 from report_playback_panel import PLAYBACK_PANEL_JS, playback_panel_html
+from report_listening_page import LISTENING_CLOCK_JS, LISTENING_CSS, LISTENING_PAGE_JS, listening_page_html
+from report_listening_weeks import LISTENING_WEEKS_CSS, LISTENING_WEEKS_JS
 from report_duplicates import REPORT_DUPLICATES_JS
 from report_identity import identity_page, IDENTITY_JS
 from report_storage import storage_page, STORAGE_JS, STORAGE_CSS
@@ -91,7 +93,7 @@ LUCIDE_ICON_NODES = {
     "audio-lines": '<path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/>',
     "house": '<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     "folder": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
-    "chart": '<path d="M5 21v-6"/><path d="M12 21V9"/><path d="M19 21V3"/>',
+    "chart-line": '<path d="M3 3v18h18"/><path d="m7 14 4-5 4 3 5-6"/>',
     "music": '<circle cx="8" cy="18" r="4"/><path d="M12 18V2l7 4"/>',
     "copy": '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
     "files": '<path d="M15 2h-4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V8"/><path d="M16.706 2.706A2.4 2.4 0 0 0 15 2v5a1 1 0 0 0 1 1h5a2.4 2.4 0 0 0-.706-1.706z"/><path d="M5 7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 1.732-1"/>',
@@ -1816,6 +1818,7 @@ def render_html(payload: dict) -> str:
     page_titles = {
         "overview": "Моя медиатека",
         "musicSection": "Музыка",
+        "listeningStats": "Статистика прослушивания",
         "duplicates": "Дубликаты",
         "settings": "Настройки",
         "mismatches": "Несоответствия",
@@ -1946,7 +1949,7 @@ def render_html(payload: dict) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{page_titles["overview"]}</title>
   <link rel="icon" type="image/svg+xml" href="{FAVICON_DATA_URI}#v={FAVICON_VERSION}">
-  <style>{REPORT_CSS}{GENRES_CSS}{REPORT_NOTIFICATIONS_CSS}{STORAGE_CSS}{TAG_EDITOR_CSS}</style>
+  <style>{REPORT_CSS}{GENRES_CSS}{REPORT_NOTIFICATIONS_CSS}{STORAGE_CSS}{TAG_EDITOR_CSS}{LISTENING_CSS}{LISTENING_WEEKS_CSS}</style>
   <noscript><style>.report-view[hidden] {{ display: block !important; }}</style></noscript>
 </head>
 <body>
@@ -1994,6 +1997,10 @@ def render_html(payload: dict) -> str:
         <a href="#musicSection" aria-label="{page_titles["musicSection"]}" title="{page_titles["musicSection"]}">
           {lucide_icon("disc", "nav-icon")}
           <span>{page_titles["musicSection"]}</span>
+        </a>
+        <a href="#listeningStats" aria-label="{page_titles["listeningStats"]}" title="{page_titles["listeningStats"]}">
+          {lucide_icon("chart-line", "nav-icon")}
+          <span>{page_titles["listeningStats"]}</span>
         </a>
         <a href="#duplicates" aria-label="{page_titles["duplicates"]}" title="{page_titles["duplicates"]}">
           {lucide_icon("files", "nav-icon")}
@@ -2098,6 +2105,8 @@ def render_html(payload: dict) -> str:
     <div class="list-pagination" id="musicPagination" hidden><p role="status" aria-live="polite"></p><button class="small" type="button">Показать ещё 10 треков</button></div>
     <div class="empty" id="musicEmpty">{'Ничего не найдено по текущему фильтру музыки.' if tracks else 'Музыкальные файлы не найдены.'}</div>
     </section>
+
+    {listening_page_html(page_titles["listeningStats"], lucide_icon("chevron-left"), lucide_icon("chevron-right"), lucide_icon("disc"))}
 
     <section class="report-view music-section duplicates-section" data-page="duplicates" id="duplicates" hidden>
     <header class="header">
@@ -2237,6 +2246,7 @@ def render_html(payload: dict) -> str:
   <script id="reportPlayer">{REPORT_PLAYER_JS}</script>
   <script id="reportUserStorage">{REPORT_USER_STORAGE_JS}</script>
   <script id="reportPlaybackPanel">{PLAYBACK_PANEL_JS}</script>
+  <script id="reportListening">{LISTENING_CLOCK_JS}{LISTENING_PAGE_JS}{LISTENING_WEEKS_JS}</script>
   <script id="reportDuplicates">{REPORT_DUPLICATES_JS}</script>
   <script id="reportPlaylists">{PLAYLISTS_JS}</script>
   <script id="reportTagEditor">{TAG_EDITOR_JS}</script>
@@ -2573,9 +2583,23 @@ def render_html(payload: dict) -> str:
       // Clear aliases as well as direct file paths before changing stored audio.
       release:()=>releaseAudioStreams(),
     }})]));
+    const listeningPage = new ReportListeningPage(userStorage, playback.audio, entry => {{
+      const cover = trackForPath(entry.path).cover;
+      if (cover) return cover;
+      const artist = (entry.name || entry.artist).toLowerCase();
+      const title = entry.title?.toLowerCase();
+      if (!artist) return '';
+      for (const card of musicCards) {{
+        if (card.dataset.sortArtist !== artist || (title && card.dataset.sortName !== title)) continue;
+        const art = card.querySelector('.music-cover img');
+        if (art) return art.getAttribute('src');
+      }}
+      return '';
+    }});
     playbackPanel = new ReportPlaybackPanel(playback, {{
       libraryKey,
       storage: userStorage,
+      onHistoryChange: () => listeningPage.refreshActivity(),
       resolveTrack: path => trackCardForPath(path)||Object.values(storageViews).some(view=>view.findRow(path)) ? trackForPath(path) : null,
       playHistoryTrack: path => {{
         const view=Object.values(storageViews).find(view=>view.findRow(path));
@@ -2646,7 +2670,7 @@ def render_html(payload: dict) -> str:
 
     function activatePage(requestedId) {{
       const playlist = playlists.playlistForPage(requestedId);
-      const id = playlist ? 'playlist' : ['overview', 'musicSection', 'duplicates', 'settings', 'mismatches', 'quarantine', 'trash'].includes(requestedId) ? requestedId : 'overview';
+      const id = playlist ? 'playlist' : Object.hasOwn(pageTitles, requestedId) ? requestedId : 'overview';
       reportPages.forEach(page => {{ page.hidden = page.dataset.page !== id; }});
       pageLinks.forEach(link => {{
         const isActive = link.getAttribute('href') === '#' + id;
@@ -2662,6 +2686,7 @@ def render_html(payload: dict) -> str:
       appWorkspace.scrollTop = 0;
       window.scrollTo(0, 0);
       if (id === 'musicSection') musicPager.activate();
+      if (id === 'listeningStats') listeningPage.show();
       if (id === 'duplicates') duplicatePager.activate();
       if (storageViews[id])void storageViews[id].activate();
       if (id === 'settings') document.getElementById('settingsTitle').focus({{preventScroll: true}});
